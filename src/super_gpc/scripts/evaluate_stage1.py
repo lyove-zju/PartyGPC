@@ -61,9 +61,7 @@ def main() -> None:
   p.add_argument("--checkpoint", type=Path, help="tracker file for --standing")
   args = p.parse_args()
   stored = json.loads((args.run_dir / "config.json").read_text())
-  for key in ("actor_betas", "example_clips", "reference_offsets"):
-    stored[key] = tuple(stored[key])
-  cfg = Stage1Cfg(**stored)
+  cfg = Stage1Cfg.from_stored(stored)
   if args.standing:
     standing(args, cfg)
     return

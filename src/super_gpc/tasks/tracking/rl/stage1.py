@@ -1,16 +1,22 @@
 """Stage 1: model-based differentiable imagined-return tracker training.
 
-SuperMimic Algorithm A.1 with a 16x7 FSQ tracker. Each iteration:
+SuperMimic Algorithm A.1 with a 16x7 FSQ tracker, trained with the PartyMimic
+recipe (https://github.com/Roboparty/PartyMimic, defaults of its ``train.py``).
+Each iteration:
 
-1. Collect 2 or 3 vector steps (UTD 0.4) with the current tracker plus
-   Gaussian action noise (sigma 0.1); store executed actions in replay.
-2. Fit the world model on 10 batches of 2048 eight-step autoregressive
-   replay windows (pose and velocity loss after analytic integration).
-3. Imagine 4096 rollouts of 32 steps from replay states through the frozen
+1. Collect 2 or 3 vector steps (UTD 0.4) with the current tracker, without
+   action noise; store executed actions in replay.
+2. Fit the structured world model (velocity deltas plus pose corrections on
+   the analytic drift) on 5 batches of 2048 eight-step autoregressive replay
+   windows, half of each batch mirrored left-right; a step whose loss is far
+   above its running mean is skipped.
+3. Imagine 2048 rollouts of 32 steps from replay states through the frozen
    model and maximize the survival-weighted, critic-bootstrapped return
-   (SuperMimic Eq. 2) through the encoder, FSQ straight-through estimator and decoder.
-4. Fit the critic to fixed lambda-return targets of those rollouts (SuperMimic Eq. 3),
-   5 epochs of 4 shuffled minibatches.
+   (SuperMimic Eq. 2) through the encoder, FSQ straight-through estimator and
+   decoder, plus self-imitation of recorded actions whose recorded return beat
+   the critic.
+4. Fit the critic to fixed, clipped lambda-return targets of those rollouts
+   (SuperMimic Eq. 3), 5 epochs of 4 shuffled minibatches, with guarded steps.
 
 The first 64 vector steps only collect; there is no model-only warm-up.
 
@@ -37,7 +43,7 @@ import torch
 from super_gpc.asset_zoo.robots.dollhouse_g1 import dollhouse_g1_constants as G1
 from super_gpc.rl import state_increments as SI
 from super_gpc.rl.networks import Critic, Tracker, WorldModel
-from super_gpc.rl.optim import MuonAdam
+from super_gpc.rl.optim import MuonAdam, gated_adam_step
 from super_gpc.rl.replay import Replay
 from super_gpc.tasks.tracking.mdp import jitter as J
 from super_gpc.tasks.tracking.mdp import kinematics as K
@@ -46,6 +52,7 @@ from super_gpc.tasks.tracking.mdp import rewards as R
 from super_gpc.tasks.tracking.mdp.commands import ReturnSampler
 from super_gpc.tasks.tracking.mdp.events import CONTEXT_DIM, normalize_context
 from super_gpc.tasks.tracking.mdp.kinematics import Kinematics
+from super_gpc.tasks.tracking.mdp.mirror import Mirror
 from super_gpc.tasks.tracking.mdp.motion_library import POLICY_HZ, MotionLibrary
 from super_gpc.tasks.tracking.rl.real_env import RealEnv, reference_window
 from super_gpc.tasks.tracking.rl.stage1_cfg import Stage1Cfg
@@ -130,6 +137,9 @@ class Stage1Trainer:
       probe_share=cfg.probe_share,
       bin_clip=self.lib.bin_clip,
       focus_seed=cfg.seed + 10000,
+      uniform_probs=(
+        self.lib.cluster_balanced_bins(cfg.reset_clusters) if cfg.reset_clusters else None
+      ),
     )
     steps = round(cfg.episode_seconds * POLICY_HZ)
     self.episode_steps = steps
@@ -148,6 +158,7 @@ class Stage1Trainer:
       cuda_graphs=cfg.cuda_graphs,
       reward_scale=cfg.reward_scale,
       reward_anchor=cfg.reward_anchor,
+      reward_shaping={k: v for k, v in cfg.training_reward.items() if k != "anchor"},
       **shared,
     )
     self.eval_names = evaluation_clips(motions, cfg.eval_envs)
@@ -175,7 +186,13 @@ class Stage1Trainer:
       self.tracker = Tracker(O.ENCODER_DIM, O.HISTORY_DIM, O.ACTION_DIM).to(device)
       torch.manual_seed(cfg.seed + 200)
       self.world = WorldModel(
-        O.LOCAL_STATE_DIM, NA, CONTEXT_DIM, SI.INCREMENT_DIM, SI.STATE_ERROR_DIM
+        O.LOCAL_STATE_DIM,
+        NA,
+        CONTEXT_DIM,
+        SI.INCREMENT_DIM + (SI.POSE_CORRECTION_DIM if cfg.world_pose_correction else 0),
+        SI.STATE_ERROR_DIM,
+        hidden=cfg.world_hidden,
+        zero_output=cfg.world_pose_correction,
       ).to(device)
       torch.manual_seed(cfg.seed + 300)
       self.critic = Critic(CRITIC_DIM).to(device)
@@ -185,6 +202,13 @@ class Stage1Trainer:
     )
     self.ema_updates = 0
     self.lr_decay_at: int | None = None
+    self.mirror = Mirror(device) if cfg.world_mirror_share > 0 else None
+    # Running loss means and skip counts of the guarded steps (device scalars,
+    # so the guards are captured in the CUDA graphs).
+    self.guards = {
+      k: torch.zeros((), device=device)
+      for k in ("model_ema", "model_skips", "critic_ema", "critic_skips", "actor_nonfinite")
+    }
     # Graphed updates need fused, capturable Adam with the learning rate held
     # in a device tensor that the schedule fills (same Adam arithmetic).
     self.init_optimizers()
@@ -234,7 +258,8 @@ class Stage1Trainer:
     # Fusing the imagined step removes the launch overhead of the unrolled FK
     # (about 6 FK evaluations per step); numerics are checked against eager.
     compile_fn = torch.compile if cfg.compile else (lambda f, **_: f)
-    self._step_fn = compile_fn(self._imagine_step, dynamic=False)
+    self._act_fn = compile_fn(self._imagine_act, dynamic=False)
+    self._outcome_fn = compile_fn(self._imagine_outcome, dynamic=False)
     self._terminal_fn = compile_fn(self._terminal_features, dynamic=False)
     self._rollout_fn = compile_fn(self.model_rollout, dynamic=False)
     if self.graphed:
@@ -256,15 +281,24 @@ class Stage1Trainer:
       self.ref_contact = torch.cat(contacts)
 
   def init_optimizers(self) -> None:
-    """CQ optimizers, shared with refinement so checkpoint moments stay compatible."""
+    """Muon/Adam optimizers with PartyMimic's decoupled Muon weight decay."""
     cfg = self.cfg
     kw = dict(fused=self.device.startswith("cuda"), capturable=self.graphed)
-    self.opt_world = MuonAdam(self.world, [self.world.dynamics], cfg.lr, betas=(0.9, 0.999), **kw)
+    self.opt_world = MuonAdam(
+      self.world,
+      [self.world.dynamics],
+      cfg.lr,
+      betas=(0.9, 0.999),
+      weight_decay=cfg.muon_weight_decay,
+      **kw,
+    )
     self.opt_actor = MuonAdam(
       self.tracker,
       [self.tracker.encoder, self.tracker.decoder],
       cfg.lr,
       betas=cfg.actor_betas,
+      weight_decay=cfg.muon_weight_decay,
+      io=cfg.actor_muon_io,
       **kw,
     )
     self.opt_critic = torch.optim.Adam(self.critic.parameters(), lr=self._lr_value(cfg.lr), **kw)
@@ -288,6 +322,26 @@ class Stage1Trainer:
         if not torch.is_tensor(g["lr"]) or g["lr"].device != torch.device(self.device):
           g["lr"] = torch.tensor(float(g["lr"]), device=self.device)
 
+  def _guard(self, name: str, loss: torch.Tensor, grad_norm: torch.Tensor, factor: float):
+    """PartyMimic ``--wm_guard``/``--v_guard``: false for a step whose loss is
+    not finite or above ``factor`` x its running mean (which then keeps its value)."""
+    ema, skips = self.guards[f"{name}_ema"], self.guards[f"{name}_skips"]
+    ok = torch.isfinite(loss) & torch.isfinite(grad_norm) & ((ema <= 0) | (loss < factor * ema))
+    skips.add_((~ok).float())
+    ema.copy_(torch.where(ok, torch.where(ema > 0, 0.99 * ema + 0.01 * loss, loss), ema))
+    return ok
+
+  @staticmethod
+  def _keep_grads(params, ok: torch.Tensor) -> None:
+    """Zero the gradients of a skipped step (they may be non-finite)."""
+    for p in params:
+      if p.grad is not None:
+        p.grad.copy_(torch.where(ok, p.grad, 0.0))
+
+  def _clip_value(self, value: torch.Tensor) -> torch.Tensor:
+    clip = self.cfg.value_clip
+    return value.clamp(-clip, clip) if clip > 0 else value
+
   # --- shared calculations ------------------------------------------------
   def reward_terms(self, s_next, ref_next, action, prev_action):
     return R.tracking_reward(
@@ -298,7 +352,7 @@ class Stage1Trainer:
       s_next[..., 13:40],
       self.soft_lo,
       self.soft_hi,
-      anchor=self.cfg.reward_anchor,
+      **self.cfg.training_reward,
     )
 
   def remaining(self, lib, clip, frame) -> torch.Tensor:
@@ -322,7 +376,16 @@ class Stage1Trainer:
   def _imagine_step(
     self, s, hist, prev, ctx_n, bias, ref_now, fut, ref_next, contact, remaining, noise
   ):
-    """One differentiable imagined policy step (compiled as a unit)."""
+    """One differentiable imagined policy step, in two compiled units so that
+    ``s_next`` between them carries every gradient into it (``--v_gcons``)."""
+    feat, codes, bounded, clipped, action, s_next = self._act_fn(
+      s, hist, prev, ctx_n, ref_now, fut, remaining
+    )
+    r, p_fail, hist = self._outcome_fn(s_next, hist, prev, action, bias, ref_next, contact, noise)
+    return feat, codes, bounded, clipped, action, s_next, r, p_fail, hist
+
+  def _imagine_act(self, s, hist, prev, ctx_n, ref_now, fut, remaining):
+    """Imagined action and model step from ``s``."""
     cfg = self.cfg
     enc = O.encoder_features(self.kin_torso, s, ref_now, fut)
     feat = self.critic_features(s, prev, ctx_n, remaining, ref_now, enc).detach()
@@ -337,14 +400,22 @@ class Stage1Trainer:
     with self._amp():
       inc = self.world.increment(O.local_state(s), action, ctx_n)
     s_next = SI.compose(s, inc.float())
+    return feat, codes.detach(), bounded.detach(), clipped, action, s_next
+
+  def _imagine_outcome(self, s_next, hist, prev, action, bias, ref_next, contact, noise):
+    """Training reward, soft failure and observation history at ``s_next``."""
+    r, p_fail = self._imagined_reward(s_next, ref_next, action, prev, contact)
+    obs = O.actor_observation(s_next, action, bias, self.default_q) + noise
+    hist = torch.cat((hist[:, 1:], obs[:, None]), 1)
+    return r, p_fail, hist
+
+  def _imagined_reward(self, s_next, ref_next, action, prev, contact):
+    """Scaled imagined reward (training reward and contact bonus) and soft failure."""
+    cfg = self.cfg
     r = self.reward_terms(s_next, ref_next, action, prev)["total"]
     if cfg.contact_weight:
       r = r + R.contact_bonus(self.kin(s_next), contact, cfg.contact_weight)
-    r = r * cfg.reward_scale
-    p_fail = R.soft_failure(s_next, ref_next)
-    obs = O.actor_observation(s_next, action, bias, self.default_q) + noise
-    hist = torch.cat((hist[:, 1:], obs[:, None]), 1)
-    return feat, codes.detach(), bounded.detach(), clipped, action, s_next, r, p_fail, hist
+    return r * cfg.reward_scale, R.soft_failure(s_next, ref_next)
 
   def _terminal_features(self, s, prev, ctx_n, ref_now, fut, remaining):
     enc = O.encoder_features(self.kin_torso, s, ref_now, fut)
@@ -433,8 +504,12 @@ class Stage1Trainer:
     w = self.replay.window(t, e, 1)
     s, s1 = w["state"][:, 0], w["next_state"][:, 0]
     self.world.local_norm.fit(O.local_state(s))
-    self.world.increment_norm.fit(SI.increment(s, s1), min_std=1e-4)
+    pose = self.cfg.world_pose_correction
+    self.world.increment_norm.fit(SI.increment(s, s1, pose), min_std=1e-4)
     self.world.error_norm.fit(SI.state_error(s, s1), min_std=1e-4)
+    if pose:
+      std = self.world.error_norm.std
+      std.copy_(torch.maximum(std, torch.tensor(SI.ERROR_FLOOR, device=std.device)))
     ctx_n = normalize_context(st["context"])
     prev = hist[:, -1, O.PREV_ACTION]
     rem = self.remaining(self.lib, clip, frame)
@@ -468,6 +543,8 @@ class Stage1Trainer:
     t, e, valid = self.replay.sample_windows_fixed(cfg.model_batch_size, cfg.model_window)
     fields = ("state", "next_state", "action", "context")
     w = self.replay.window(t, e, cfg.model_window, fields)
+    if self.mirror is not None:
+      w = self.mirror.windows(w, int(cfg.model_batch_size * cfg.world_mirror_share))
     state_loss, _ = self._rollout_fn(w, cfg.model_window)
     m = valid.float()
     n = m.sum().clamp_min(1)
@@ -475,8 +552,14 @@ class Stage1Trainer:
     self.opt_world.zero_grad(set_to_none=True)
     loss.backward()
     gn = torch.nn.utils.clip_grad_norm_(self.world.parameters(), cfg.grad_clip_norm)
-    self.opt_world.step()
+    if cfg.world_guard > 0:
+      ok = self._guard("model", loss.detach(), gn, cfg.world_guard)
+      self._keep_grads(self.world.parameters(), ok)
+      self.opt_world.step(ok=ok)
+    else:
+      self.opt_world.step()
     return {
+      "guard/model_skips": self.guards["model_skips"].clone(),
       "model/loss": loss.detach(),
       "model/state_loss": (state_loss.detach() * m).sum() / n,
       "model/grad_norm": gn.detach(),
@@ -512,7 +595,11 @@ class Stage1Trainer:
     valid = torch.ones(B, device=self.device)
     ret = torch.zeros(B, device=self.device)
     feats, rewards, dones, valids, clip_frac = [], [], [], [], []
-    step = self._step_fn
+    # PartyMimic --v_gcons: the imagined states, with their gradients retained,
+    # and what the reward, termination and critic features at them depend on.
+    gcons = cfg.value_grad_weight > 0
+    states, survivals, frames, actions, contacts, ends = [s], [], [], [prev], [], []
+    step = self._imagine_step
     for t in range(H):
       ref_now, fut = reference_window(lib, clip, frame, cfg.reference_offsets)
       next_frame = torch.minimum(frame + 1, length - 1)
@@ -536,11 +623,20 @@ class Stage1Trainer:
         noise,
       )
       if t == 0:
-        codes0, bounded0 = codes, bounded
+        codes0, bounded0, action0 = codes, bounded, action
       feats.append(feat)
       clip_frac.append(clipped)
       end = (frame + 1 >= length - 1).float()
       d = end + (1 - end) * p_fail
+      if gcons:
+        if t < H - 1:
+          s_next.retain_grad()
+        states.append(s_next)
+        actions.append(action.detach())
+        survivals.append(survival.detach())
+        frames.append(frame)
+        contacts.append(contact)
+        ends.append(end)
       ret = ret + (gamma**t) * survival * r
       rewards.append(r.detach())
       dones.append(d.detach())
@@ -552,17 +648,33 @@ class Stage1Trainer:
     ref_now, fut = reference_window(lib, clip, frame, cfg.reference_offsets)
     cf = self._terminal_fn(s, prev, ctx_n, ref_now, fut, self.remaining(lib, clip, frame))
     feats.append(cf.detach())
-    value_h = self.critic(cf)
+    value_h = self._clip_value(self.critic(cf))
     ret = ret + (gamma**H) * survival * value_h
     loss = -ret.mean() / H
+    sil_stats = {}
+    if cfg.sil_weight > 0:
+      # PartyMimic adds sil x l_sil to -mean(J); this loss is -mean(J) / H.
+      l_sil, sil_stats = self._sil_loss(st, ctx_n, feats[0], action0)
+      loss = loss + cfg.sil_weight * l_sil / H
     self.opt_actor.zero_grad(set_to_none=True)
     self.backward_actor(loss)
+    gc = None
+    if gcons:
+      gc = self._value_grad_targets(
+        states, survivals, frames, actions, contacts, ends, rewards, dones, value_h, clip, ctx_n
+      )
     enc_gn = _grad_norm_t(self.tracker.encoder.parameters())
     dec_gn = _grad_norm_t(self.tracker.decoder.parameters())
     gn = torch.nn.utils.clip_grad_norm_(self.tracker.parameters(), cfg.grad_clip_norm)
     torch.nn.utils.clip_grad_value_(self.tracker.parameters(), cfg.actor_grad_clip_value)
-    self.opt_actor.step()
+    # PartyMimic gated step: a non-finite update changes neither weights nor optimizer state.
+    finite = torch.isfinite(gn)
+    self.guards["actor_nonfinite"].add_((~finite).float())
+    self._keep_grads(self.tracker.parameters(), finite)
+    self.opt_actor.step(ok=finite)
     stats = {
+      **sil_stats,
+      "guard/actor_nonfinite": self.guards["actor_nonfinite"].clone(),
       "actor/loss": loss.detach(),
       "actor/imagined_return": ret.detach().mean(),
       "actor/imagined_reward": torch.stack(rewards).mean(),
@@ -574,18 +686,171 @@ class Stage1Trainer:
       **fsq_stats(codes0, bounded0),
       "fsq/_codes": codes0,
     }
-    data = (torch.stack(feats), torch.stack(rewards), torch.stack(dones), torch.stack(valids))
+    data = (torch.stack(feats), torch.stack(rewards), torch.stack(dones), torch.stack(valids), gc)
     return stats, data
 
   def backward_actor(self, loss: torch.Tensor) -> None:
     """Backpropagate the actor objective."""
     loss.backward()
 
-  def fit_critic(self, feats, rewards, dones, valids) -> None:
-    self._record(**self._critic_update(feats, rewards, dones, valids))
+  def _value_grad_targets(
+    self, states, survivals, frames, actions, contacts, ends, rewards, dones, value_h, clip, ctx_n
+  ) -> dict[str, torch.Tensor]:
+    """PartyMimic ``value_grad_targets`` (``--v_gcons``): grad_{S_k} G_k for
+    k = 1..H-1, G_k the imagined return from S_k bootstrapped with the clipped
+    V(S_H). The retained BPTT gradients of the actor loss give gamma^k c_k
+    grad G_k plus the direct terms of the reward and soft termination at S_k
+    (they belong to the step into S_k), which are removed.
 
-  def _critic_update(self, feats, rewards, dones, valids) -> dict[str, torch.Tensor]:
+    Returns the flattened ((H-1) B rows) states S_k and the critic-feature
+    inputs at them, the target gradients, a mask c_k > 0.5 and the
+    per-coordinate scales of ``_gc_coords``."""
     cfg = self.cfg
+    H, B = len(survivals), clip.shape[0]
+    gamma = cfg.gamma
+    with torch.no_grad():
+      G, Gs = value_h.detach().float(), []
+      for t in range(H - 1, 0, -1):
+        G = rewards[t] + gamma * (1 - dones[t]) * G
+        Gs.append(G)
+      Gk = torch.stack(Gs[::-1])  # G_1 .. G_{H-1}
+      c = torch.stack(survivals)  # c_t: survival before step t
+      disc = gamma ** torch.arange(H, device=self.device, dtype=torch.float32)[:, None]
+      w_r = (disc * c)[:-1]  # reward at S_{t+1}: gamma^t c_t
+      w_d = gamma * w_r * Gk  # termination at S_{t+1}: gamma^{t+1} c_t G_{t+1}
+      ck = (disc * c)[1:]  # gamma^k c_k
+      scale = _gc_scale(torch.stack([s.detach() for s in states]))
+    flat = lambda xs: torch.stack(xs[: H - 1]).flatten(0, 1)  # noqa: E731
+    S = torch.stack([s.detach() for s in states[1:H]]).flatten(0, 1).requires_grad_()
+    clip_k = clip.repeat(H - 1)
+    rl, p_fail = self._imagined_reward(
+      S,
+      self.lib.state(clip_k, flat(frames) + 1),
+      flat(actions[1:]),
+      flat(actions),
+      flat(contacts),
+    )
+    end = flat(ends)
+    dl = end + (1 - end) * p_fail
+    (loc,) = torch.autograd.grad((w_r.flatten() * rl - w_d.flatten() * dl).sum(), S)
+    bptt = torch.stack(
+      [s.grad if s.grad is not None else torch.zeros_like(s) for s in states[1:H]]
+    ).flatten(0, 1)
+    # The actor loss is -mean_B(return) / H (+ terms of the start action only).
+    target = (-B * H * bptt - loc) / ck.flatten().clamp_min(1e-3)[:, None]
+    return {
+      "state": S.detach(),
+      "prev": torch.stack(actions[1:H]).flatten(0, 1),
+      "clip": clip_k,
+      "frame": torch.stack(frames[1:H]).flatten(0, 1),
+      "ctx_n": ctx_n.repeat(H - 1, 1),
+      "target": target.detach(),
+      "mask": (c[1:] > 0.5).float().flatten(),
+      "scale": scale,
+    }
+
+  def _value_grad_loss(self, gc: dict, idx: torch.Tensor):
+    """PartyMimic ``gcons_loss`` on a minibatch of imagined states: a surrogate
+    whose parameter gradient is that of the relative squared error of grad_s V
+    in ``_gc_coords`` (double backward through the critic MLP only; the
+    critic-input Jacobian enters by central differences along the error's
+    direction). Returns it, the error, the masked mean cosine to the target and
+    the mean squared target."""
+    lib, offsets = self.lib, self.cfg.reference_offsets
+    clip, frame = gc["clip"][idx], gc["frame"][idx]
+    prev, ctx_n, m, scale = gc["prev"][idx], gc["ctx_n"][idx], gc["mask"][idx], gc["scale"]
+    ref_now, fut = reference_window(lib, clip, frame, offsets)
+    remaining = self.remaining(lib, clip, frame)
+
+    def features(s):
+      return self._terminal_fn(s, prev, ctx_n, ref_now, fut, remaining)
+
+    S = gc["state"][idx].detach().requires_grad_()
+    X = features(S)
+    Xl = X.detach().requires_grad_()
+    (u,) = torch.autograd.grad(self.critic(Xl).sum(), Xl, create_graph=True)
+    (gS,) = torch.autograd.grad(X, S, grad_outputs=u.detach())
+    gS = gS.detach().requires_grad_()
+    q = S[..., 3:7].detach()
+    zt = _gc_coords(gc["target"][idx], q, scale)
+    diff = _gc_coords(gS, q, scale) - zt
+    msum = m.sum().clamp_min(1)
+    den = (m * (zt * zt).sum(-1)).sum() / msum
+    err = (m * (diff * diff).sum(-1)).sum() / msum / den.clamp_min(1e-12)
+    (e,) = torch.autograd.grad(err, gS)
+    with torch.no_grad():
+      eps = (0.05 / _gc_coords(e, q, 1 / scale).norm(dim=-1).clamp_min(1e-12))[:, None]
+      Je = (features(S + eps * e) - features(S - eps * e)) / (2 * eps)
+      zg = diff + zt
+      cos = (m * (zg * zt).sum(-1) / (zg.norm(dim=-1) * zt.norm(dim=-1)).clamp_min(1e-12)).sum()
+      cos = cos / msum
+    return (u * Je).sum(), err.detach(), cos, den.detach()
+
+  @torch.no_grad()
+  def recorded_returns(self, st: dict, ctx_n: torch.Tensor):
+    """PartyMimic ``real_returns``: the discounted training return the simulator
+    recorded over the ``horizon`` transitions from each imagination start
+    (reward recomputed on the recorded states, with the contact bonus),
+    bootstrapped with the critic where the episode did not end.
+
+    Returns (B,) returns, (B,) 1 where the whole window is recorded and holds
+    no timeout (a truncation, which this return would treat as an end), and
+    the (B, NA) recorded action at the start."""
+    cfg, lib = self.cfg, self.lib
+    H, gamma = cfg.horizon, cfg.gamma
+    fields = ("next_state", "action", "clip", "frame", "failure", "clip_end", "timeout")
+    w = self.replay.window(st["t"], st["env"], H, fields)
+    B = st["t"].shape[0]
+    clip, frame = w["clip"].long(), w["frame"].long()
+    prev0 = st["history"][:, -1, O.PREV_ACTION]
+    prev = torch.cat((prev0[:, None], w["action"][:, :-1]), 1)
+    s1, c, f = w["next_state"].flatten(0, 1), clip.flatten(), frame.flatten()
+    r = self.reward_terms(s1, lib.state(c, f + 1), w["action"].flatten(0, 1), prev.flatten(0, 1))[
+      "total"
+    ]
+    if cfg.contact_weight:
+      nxt = torch.minimum(f + 1, lib.lengths[c] - 1)
+      contact = self.ref_contact[lib.offsets[c] + nxt]
+      r = r + R.contact_bonus(self.kin(s1), contact, cfg.contact_weight)
+    r = (r * cfg.reward_scale).view(B, H)
+    done = (w["failure"] | w["clip_end"] | w["timeout"]).float()
+    alive = torch.cumprod(1 - done, 1)
+    before = torch.cat((torch.ones_like(alive[:, :1]), alive[:, :-1]), 1)
+    disc = gamma ** torch.arange(H, device=self.device, dtype=torch.float32)
+    ce = clip[:, -1]
+    fe = torch.minimum(frame[:, -1] + 1, lib.lengths[ce] - 1)
+    ref_now, fut = reference_window(lib, ce, fe, cfg.reference_offsets)
+    cf = self._terminal_fn(
+      w["next_state"][:, -1], w["action"][:, -1], ctx_n, ref_now, fut, self.remaining(lib, ce, fe)
+    )
+    ret = (disc * before * r).sum(1) + gamma**H * alive[:, -1] * self._clip_value(self.critic(cf))
+    recorded = st["t"] + H <= self.replay.count_t
+    timeout = (w["timeout"].float() * before).sum(1) > 0
+    return ret, (recorded & ~timeout).float(), w["action"][:, 0]
+
+  def _sil_loss(self, st: dict, ctx_n: torch.Tensor, feat0: torch.Tensor, action0: torch.Tensor):
+    """PartyMimic ``--sil``: pull the first imagined action towards the recorded
+    one where the recorded return beat the critic's value of the start state,
+    weighted by that advantage in mean |A| units (capped), in radians."""
+    cfg = self.cfg
+    ret, ok, recorded_action = self.recorded_returns(st, ctx_n)
+    with torch.no_grad():
+      adv = (ret - self._clip_value(self.critic(feat0))) * ok
+      weight = (adv / (adv.abs().mean() + 1e-6)).clamp(0, cfg.sil_weight_max)
+    error = (((action0 - recorded_action) * self.action_scale) ** 2).mean(-1)
+    loss = (weight * error).mean()
+    return loss, {
+      "sil/loss": loss.detach(),
+      "sil/positive_fraction": (adv > 0).float().sum() / ok.sum().clamp_min(1),
+      "sil/recorded_fraction": ok.mean(),
+    }
+
+  def fit_critic(self, feats, rewards, dones, valids, gc=None) -> None:
+    self._record(**self._critic_update(feats, rewards, dones, valids, gc))
+
+  def _critic_update(self, feats, rewards, dones, valids, gc=None) -> dict[str, torch.Tensor]:
+    cfg = self.cfg
+    gc_stats = {}
     H, B = rewards.shape
     with torch.no_grad():
       values = self.critic(feats)
@@ -596,18 +861,42 @@ class Stage1Trainer:
           (1 - cfg.lam) * values[t + 1] + cfg.lam * nxt
         )
         target[t] = nxt
+      # PartyMimic --v_clip with --v_clip_raw: lambda returns from the raw
+      # values, clipped targets, loss on the raw output.
+      target = self._clip_value(target)
     x, y, m = feats[:H].reshape(H * B, -1), target.reshape(-1), valids.reshape(-1)
     n = H * B
-    for _ in range(cfg.critic_epochs):
+    for epoch in range(cfg.critic_epochs):
       perm = torch.randperm(n, device=self.device)
       for chunk in perm.chunk(cfg.critic_minibatches):
         err = (self.critic(x[chunk]) - y[chunk]) ** 2
         loss = (err * m[chunk]).sum() / m[chunk].sum().clamp_min(1)
+        total = loss
+        if gc is not None and epoch < cfg.value_grad_epochs:
+          rows = gc["mask"].shape[0]
+          idx = torch.randint(0, rows, (min(cfg.value_grad_states, rows),), device=self.device)
+          surrogate, gc_err, gc_cos, gc_den = self._value_grad_loss(gc, idx)
+          total = loss + cfg.value_grad_weight * surrogate
+          gc_stats = {
+            "critic/value_grad_error": gc_err,
+            "critic/value_grad_cosine": gc_cos,
+            "critic/value_grad_target_sq": gc_den,
+          }
         self.opt_critic.zero_grad(set_to_none=True)
-        loss.backward()
+        total.backward()
         gn = torch.nn.utils.clip_grad_norm_(self.critic.parameters(), cfg.grad_clip_norm)
-        self.opt_critic.step()
+        if cfg.value_guard > 0:
+          ok = self._guard("critic", loss.detach(), gn, cfg.value_guard)
+          self._keep_grads(self.critic.parameters(), ok)
+          gated_adam_step(self.opt_critic, ok)
+        else:
+          self.opt_critic.step()
     return {
+      **gc_stats,
+      "guard/critic_skips": self.guards["critic_skips"].clone(),
+      "critic/value_clip_fraction": (values.abs() > cfg.value_clip).float().mean()
+      if cfg.value_clip > 0
+      else torch.zeros((), device=self.device),
       "critic/loss": loss.detach(),
       "critic/grad_norm": gn.detach(),
       "critic/value_mean": values[:H].mean(),
@@ -1074,6 +1363,7 @@ class Stage1Trainer:
       "normalizers_fitted": self.normalizers_fitted,
       "probe_rng": self.probe_rng.get_state() if hasattr(self, "probe_rng") else None,
       "optim_rng": getattr(self, "optim_rng", {}),
+      "guards": {k: v.clone() for k, v in self.guards.items()},
     }
 
   def load_resumable(self, state: dict) -> None:
@@ -1083,6 +1373,8 @@ class Stage1Trainer:
       self.ema_updates = state["ema_updates"]
     self.lr_decay_at = state.get("lr_decay_at")
     self.optim_rng = state.get("optim_rng", {})
+    for k, v in state.get("guards", {}).items():
+      self.guards[k].copy_(v)
     if state.get("probe_rng") is not None:
       self.probe_rng.set_state(state["probe_rng"].cpu())
     self.world.load_state_dict(state["world"])
@@ -1105,6 +1397,23 @@ class Stage1Trainer:
     # with fresh episode ids so no replay window crosses the gap.
     self.train_env.next_episode_id = state["next_episode_id"]
     self.train_env.reset()
+
+
+def _gc_coords(g: torch.Tensor, q: torch.Tensor, scale) -> torch.Tensor:
+  """``--v_gcons``: a (..., 67) state gradient as 66 coordinates times the
+  per-coordinate scales; the quaternion part as its pairing with body-frame
+  rotations, 0.5 vec(q* g) (PartyMimic pairs rotation matrices: vee(R^T G))."""
+  rot = 0.5 * K.quat_mul(K.quat_conj(q), g[..., 3:7])[..., 1:]
+  return torch.cat((g[..., 0:3], rot, g[..., 7:]), -1) * scale
+
+
+def _gc_scale(states: torch.Tensor) -> torch.Tensor:
+  """``--v_gcons``: per-coordinate std of the one-step changes along the
+  (H + 1, B, 67) imagined windows, rotations as body-frame rotation vectors."""
+  a, b = states[:-1], states[1:]
+  rot = K.quat_to_rotvec(K.quat_mul(K.quat_conj(a[..., 3:7]), b[..., 3:7]))
+  d = torch.cat((b[..., 0:3] - a[..., 0:3], rot, b[..., 7:] - a[..., 7:]), -1)
+  return d.flatten(0, 1).std(0).clamp_min(1e-6)
 
 
 def _grad_norm(params) -> float:

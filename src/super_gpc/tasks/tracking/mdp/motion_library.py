@@ -132,6 +132,56 @@ class MotionLibrary:
     root_v, root_w, jd = qv[..., 0:3], qv[..., 3:6], qv[..., 6:33]
     return torch.cat([qp[..., 0:7], root_v, root_w, qp[..., 7:34], jd], -1)
 
+  def bin_features(self) -> torch.Tensor:
+    """PartyMimic ``MotionLib.bin_features``, (num_bins, 5) per one-second bin:
+    pelvis height mean and std, log(1 + horizontal pelvis speed), |yaw rate|
+    and log(1 + joint speed norm)."""
+    clip = torch.repeat_interleave(torch.arange(self.num_clips, device=self.device), self.lengths)
+    frame = torch.arange(len(clip), device=self.device) - self.offsets[clip]
+    last = torch.cat((self.bin_first[1:], self.bin_first.new_tensor([self.num_bins]))) - 1
+    fb = torch.minimum(self.bin_first[clip] + frame // POLICY_HZ, last[clip])
+    count = torch.zeros(self.num_bins, device=self.device).index_add_(
+      0, fb, torch.ones(len(fb), device=self.device)
+    )
+
+    def mean(x: torch.Tensor) -> torch.Tensor:
+      return torch.zeros(self.num_bins, device=self.device).index_add_(0, fb, x) / count
+
+    z = self.qpos[:, 2]
+    mz = mean(z)
+    sz = (mean(z * z) - mz**2).clamp_min(0).sqrt()
+    # qvel angular velocity is in the pelvis frame; the yaw rate is its world z.
+    q = self.qpos[:, 3:7]
+    yaw_rate = K.quat_rotate(q, self.qvel[:, 3:6])[:, 2]
+    return torch.stack(
+      (
+        mz,
+        sz,
+        torch.log1p(mean(self.qvel[:, :2].norm(dim=-1))),
+        mean(yaw_rate.abs()),
+        torch.log1p(mean(self.qvel[:, 6:33].norm(dim=-1))),
+      ),
+      -1,
+    )
+
+  def cluster_balanced_bins(self, k: int, iters: int = 50, seed: int = 0) -> torch.Tensor:
+    """PartyMimic ``--div_k`` (``--div_tau`` 0): bin probabilities with equal
+    mass per k-means cluster of the standardized ``bin_features`` and uniform
+    inside a cluster, so resets follow motion diversity instead of duration."""
+    x = self.bin_features()
+    x = (x - x.mean(0)) / x.std(0).clamp_min(1e-6) if len(x) > 1 else x * 0
+    g = torch.Generator(device="cpu").manual_seed(seed)
+    c = x[torch.randperm(len(x), generator=g)[:k].to(x.device)].clone()
+    for _ in range(iters):
+      lab = torch.cdist(x, c).argmin(1)
+      for j in range(len(c)):
+        m = lab == j
+        if m.any():
+          c[j] = x[m].mean(0)
+    lab = torch.cdist(x, c).argmin(1)
+    n = torch.bincount(lab, minlength=len(c)).float()
+    return (1.0 / (n > 0).sum() / n.clamp_min(1))[lab]
+
   def sample_start(self, bins: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     clip = self.bin_clip[bins]
     lo = self.bin_index[bins] * POLICY_HZ

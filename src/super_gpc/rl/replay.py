@@ -110,6 +110,7 @@ class Replay:
     t = self._uniform(lo, self.count_t, batch)
     e = torch.randint(0, self.num_envs, (batch,), device=self.device)
     out = {k: self._gather(k, t, e) for k in ("state", "context", "clip", "frame")}
+    out["t"], out["env"] = t, e  # absolute step and env, for ``window`` from the start
     back = torch.arange(history - 1, -1, -1, device=self.device)  # oldest first
     ep_step = self._gather("ep_step", t, e).long()
     offset = torch.minimum(back[None], ep_step[:, None])

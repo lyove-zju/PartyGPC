@@ -31,6 +31,7 @@ configuration dataclasses are the authoritative values:
 | **BM** | BeyondMimic `whole_body_tracking@9db9158`: tracking configuration, reward alignment and G1 actuation |
 | **MJLab** | `mujocolab/mjlab@dcdf6ce`, the pinned simulation dependency |
 | **AMP** | Peng et al. 2021, adversarial motion priors |
+| **PM** | PartyMimic (`Roboparty/PartyMimic@0c17a63`): the defaults of `src/partymimic/train.py` and the code they select; no paper setting |
 | **ER** | Extreme-RGMT (arXiv:2607.20110v1), Table II: four additional dynamics randomization ranges |
 
 Only Extreme-RGMT's four dynamics randomization ranges are used; its
@@ -238,18 +239,42 @@ environment instances and never touch training episodes.
 
 ## Stage 1 tracker
 
-`Stage1Trainer` implements SM Algorithm A.1 with a 16×7 FSQ tracker. Each
+`Stage1Trainer` implements SM Algorithm A.1 with a 16×7 FSQ tracker, trained
+with the PartyMimic recipe (PM), which replaces the earlier CQ recipe. Each
 iteration:
 
 1. Collect 2 or 3 vector steps (UTD 0.4, alternating) with the current
-   tracker plus Gaussian action noise (σ 0.1), storing executed actions.
-2. Fit the world model on 10 batches of 2048 eight-step autoregressive replay
-   windows.
-3. Imagine 4096 rollouts of 32 steps from replay states through the frozen
+   tracker and no action noise, storing executed actions.
+2. Fit the world model on 5 batches of 2048 eight-step autoregressive replay
+   windows, half of each batch mirrored left-right.
+3. Imagine 2048 rollouts of 32 steps from replay states through the frozen
    world model and maximize the survival-weighted, critic-bootstrapped return
-   through the decoder, FSQ straight-through estimator and encoder.
-4. Fit the critic to fixed λ-return targets of those rollouts: 5 epochs of 4
-   shuffled minibatches.
+   through the decoder, FSQ straight-through estimator and encoder, plus a
+   self-imitation term on recorded actions.
+4. Fit the critic to fixed, clipped λ-return targets of those rollouts: 5
+   epochs of 4 shuffled minibatches, the first epoch with value-gradient
+   consistency.
+
+The PartyMimic recipe is the last block of `Stage1Cfg`. `CQ_RECIPE` and
+`CQ_SIZES` in `stage1_cfg.py` hold the values that restore the CQ recipe:
+`gpc-train-stage1 --cq-recipe` starts a run with them, and a `config.json`
+stored before the PartyMimic fields existed is read with `CQ_RECIPE`, so
+earlier runs resume and evaluate with the networks and recipe they were
+trained with. With those values the trainer reproduced the earlier code's
+logged metrics over a three-iteration CPU smoke run.
+
+Not adopted from PartyMimic, and why:
+
+- The decoder's reference skip (`--pi_ref_skip`), its goal and observation
+  layout and its running normalizers: Stage 2, CoLA and the exported graphs
+  decode FSQ codes without a reference and rely on normalizers fitted once.
+- Value-gradient consistency's denominator floor (`--gc_den_floor`): off
+  by default in PartyMimic.
+- Actuation lag (`--act_lag 1,4`) and wrist payload randomization
+  (`--wrist_payload 2.0`): simulator-side randomization, outside the Stage 1
+  recipe; the environment and its context layout are unchanged.
+- PartyMimic's options that are off by default (sparse interface,
+  cross-attention encoder, terrain, allocation, pipeline).
 
 The first 64 vector steps only collect; normalizers are fitted on them. There
 is no model-only warm-up.
@@ -261,7 +286,7 @@ is no model-only warm-up.
 | Encoder | 690 → 2048 → 1024 → 512 → 256 → 16, ELU | SM Table A.4 widths; 16-scalar latent is Choice |
 | FSQ | `round(3 tanh(e))`, integers −3…3, straight-through; decoder input `codes / 3` | FSQ with 7 levels; scaling is Choice |
 | Decoder | (870 history + 16 latent) → 2048 → 1024 → 512 → 256 → 27, ELU; output layer scaled by 0.01, zero bias | SM Table A.4; init Choice |
-| Dynamics | (64 local state + 27 action + 113 context) → 3 × 2048, LayerNorm + SiLU → 33 | SM Table A.4; activation Choice |
+| Dynamics | (64 local state + 27 action + 113 context) → 3 × 1024, LayerNorm + SiLU → 66, output layer zero-initialized | PM `--wm_hidden`, `--wm_structured` (SM Table A.4 and CQ: 3 × 2048 → 33) |
 | Critic | 901 → 256 → 128 → 1, ELU; output × 100 × `reward_scale` | SM Table A.4; scale Choice |
 
 Activation, normalization and initialization are not published; the choices
@@ -285,10 +310,32 @@ velocity deltas (pelvis linear and angular velocity in the current pelvis
 frame, then 27 joint velocities). Root position, quaternion and joint
 positions integrate analytically with the current velocity plus 0.625 of the
 delta at dt 0.02 s (`(decimation + 1) / (2 decimation)`); angular velocity is
-transported into the next pelvis frame. No pose correction is learned. The
+transported into the next pelvis frame. The
 loss is the per-step mean squared 66-channel pose/velocity error, normalized
 by the fitted full-state error std and summed over the 8-step window. Windows
 never cross a reset or a collection gap.
+
+PartyMimic recipe (PM `--wm_structured`, `--wm_mirror`, `--wm_guard`):
+
+- **Pose corrections.** The MLP has 33 further outputs added to the analytic
+  drift: pelvis position (heading axes), pelvis rotation vector (pelvis
+  frame) and 27 joint positions. Their regression scale is fitted on what the
+  drift leaves of the one-step pose change. The output layer starts at zero,
+  so the model starts as the analytic integrator.
+- **Error floors.** The error std is at least 3e-3 m (position), 5e-3 rad
+  (rotation), 2e-2 m/s, 5e-2 rad/s, 3e-3 rad (joints) and 5e-2 rad/s (joint
+  velocities), PartyMimic's `ERR_FLOOR`.
+- **Mirror augmentation.** The first half of each batch is replaced by its
+  left-right mirror image (states, actions and physics context:
+  `mdp/mirror.py`). The mirror reflects the world y axis, swaps left and
+  right joints and flips roll, yaw and pan joints, lateral COM offset and
+  encoder bias signs accordingly.
+- **Guard.** A model step whose loss is not finite or exceeds 5 × its running
+  mean (EMA 0.99 over accepted steps) is skipped without changing weights or
+  optimizer state (`guard/model_skips` counts them).
+
+Our adaptation: PartyMimic normalizes with running statistics; here the
+normalizers stay fitted once on the initial fill, as before.
 
 Rewards, observations and termination are analytic, not learned. Termination
 in imagination is BlinkMimic's soft failure probability:
@@ -300,7 +347,43 @@ in imagination is BlinkMimic's soft failure probability:
   history; old noise is never redrawn.
 - An imagined trajectory ends at clip completion (termination weight 1, later
   steps masked); 10 s timeouts are not modeled.
-- Actor loss: negative mean imagined return divided by the horizon.
+- Actor loss: negative mean imagined return divided by the horizon, plus the
+  self-imitation term below.
+- **Self-imitation** (PM `--sil 1.0`, `--sil_wmax 5`): for each imagination
+  start, the return the simulator recorded over the next 32 transitions is
+  recomputed with the training reward (contact bonus included) and
+  bootstrapped with the critic where the episode did not end. Its advantage
+  over the critic's value of the start state, in units of the batch mean
+  |advantage| and clamped to [0, 5], weights the mean squared difference in
+  radians between the first imagined action and the recorded one. Windows not
+  yet fully recorded get zero weight. Our adaptations: windows holding a 10 s
+  timeout also get zero weight, and the term is divided by the horizon like
+  the return, which keeps PartyMimic's ratio between the two.
+- **Gated actor step** (PM): an update with a non-finite gradient norm
+  changes neither weights nor optimizer state (`guard/actor_nonfinite`).
+- **Value clip** (PM `--v_clip 10`, `--v_clip_raw`): bootstrap values are
+  clamped to ±10 return units; critic targets are λ-returns of the raw values,
+  then clamped, and the loss is on the raw output.
+- **Critic guard** (PM `--v_guard 5`): as the model guard, per minibatch step
+  (`guard/critic_skips`); it judges the value loss alone.
+- **Value-gradient consistency** (PM `--v_gcons 0.5`, `--v_gcons_n 4096`,
+  `--v_gcons_epochs 1`): targets are ∇_{S_k} G_k for the imagined states
+  k = 1…31, G_k the imagined return from S_k bootstrapped with the clipped
+  V(S_32). They come from the actor backward pass (gradients retained on the
+  imagined states, times B × H to undo the loss's mean and 1/H) minus the
+  direct gradient of the reward and soft termination at S_k, divided by
+  γ^k c_k (clamped at 1e-3); states with c_k ≤ 0.5 are masked out. In each
+  minibatch of the first critic epoch, 4096 of those states are drawn and
+  0.5 × the relative squared error between ∇_s V and the target is added to
+  the value loss. Errors are measured in coordinates scaled by the std of
+  the one-step state changes in the batch; the quaternion's gradient enters
+  as its body-frame rotation pairing `0.5 vec(q* ⊗ g)`. The parameter
+  gradient uses double backward through the critic MLP and a central
+  difference (step 0.05 in scaled units) of the critic features along the
+  error direction. Our adaptation: the 67-channel quaternion state in place
+  of PartyMimic's rotation matrix. Logged as `critic/value_grad_error`,
+  `critic/value_grad_cosine` and `critic/value_grad_target_sq`. A run
+  configuration stored without `value_grad_weight` keeps it off.
 - Critic input (901): local state (64), normalized context (113), previous
   action (27), encoder features (690), original-global torso anchor
   position/orientation errors in robot-yaw axes (6) and clip frames remaining,
@@ -327,12 +410,23 @@ The 15 tracked link origins are pelvis, torso, head tilt link, and left/right
 hip roll, knee, ankle roll, shoulder roll, elbow and wrist hand links. There
 are no contact, energy, torque or alive terms in this base reward.
 
-CQ recipe choices:
+PartyMimic training reward (PM `--std_scale 0.35`, `--wrist_kernel 0.5`,
+`--wrist_std_mult 0.5`), used by real collection, the return sampler,
+self-imitation and imagination; evaluation, the held-out model reward error
+and the diagnostic return keep the table above:
+
+- The stds of the body and anchor position and orientation kernels are
+  multiplied by 0.35 (0.105 m and 0.14 rad).
+- A wrist kernel `0.5 × exp(−mean ‖Δp_wrist‖² / 0.0525²)` on the two aligned
+  wrist hand links is added, so the maximum unpenalized training reward is
+  5.5; the return sampler normalizes by it.
+
+Recipe choices kept from CQ:
 
 - The reward aligns and anchors on the pelvis (`reward_anchor = 0`); encoder
   alignment stays on the torso.
-- Real collection uses `0.02 ×` the base reward. Imagination uses
-  `0.02 × (base + contact bonus)`.
+- Real collection uses `0.02 ×` the training reward. Imagination uses
+  `0.02 × (training reward + contact bonus)`.
 - **Contact reward** (imagination only, BlinkMimic-derived, weight 0.25):
   `0.25 × mean_feet(1 − (c_sim − c_ref)² + c_ref exp(−‖v_xy‖² / 0.3²))` with
   `c_sim = σ((0.045 − z_ankle) / 0.005)` on the ankle-roll link origins.
@@ -348,22 +442,23 @@ CQ recipe choices:
 | Setting | Value | Source |
 | --- | --- | --- |
 | Envs / replay | 4096 per GPU / 1000 steps per env, FIFO | SM |
-| Model window, batches, batch size | 8 / 10 / 2048 | SM Table A.5 |
-| Actor batch / horizon | 4096 / 32 | SM Table A.5 |
+| Model window, batches, batch size | 8 / 5 / 2048 | SM Table A.5; batches PM `--wm_batches` (SM: 10) |
+| Actor batch / horizon | 2048 / 32 | PM `--pi_batch` (SM: 4096) / SM Table A.5 |
 | Critic fitting | 5 epochs × 4 minibatches | SM Table A.5 |
-| Collection noise / UTD | σ 0.1 / 0.4 | SM Table A.5 |
-| World model and actor optimizer | Muon on hidden Linear weights, Adam on the rest | CQ, BlinkMimic `optim.py` |
+| Collection noise / UTD | none / 0.4 | PM `--action_noise 0` (SM: σ 0.1) / SM Table A.5 |
+| World model and actor optimizer | Muon on Linear weights, Adam on the rest | CQ, BlinkMimic and PartyMimic `optim.py` |
 | Critic optimizer | Adam | SM |
 | Base LR | 4e-4, cosine to 0.03 × over 250,000 iterations, then constant | CQ; SM schedule |
 | Actor LR multiplier | 4×, decaying linearly to 1× over 300 updates once diagnostic normalized return ≥ 0.75 or at update 1400 | CQ |
 | Adam betas | actor (0.9, 0.95); world and critic (0.9, 0.999); eps 1e-8, no weight decay | SM / Choice |
-| Muon | momentum 0.95 (Nesterov), 5 Newton–Schulz steps, no weight decay, `match_rms_adamw` LR scaling | CQ |
+| Muon | momentum 0.95 (Nesterov), 5 Newton–Schulz steps, decoupled weight decay 0.1, `match_rms_adamw` LR scaling | CQ; weight decay PM `--muon_wd` |
 | Gradient clipping | global norm 1.0 everywhere; actor also elementwise ±0.1 | SM Table A.5 |
 | Policy EMA | decay 0.995 per update; used for inference, export and as the Stage 2 teacher | CQ |
 | γ / λ | 0.99 / 0.95 | SM Table A.5 |
 | Length | 320,000 iterations (`--iterations` sets the run budget) | SM Table A.5 |
 
-Muon excludes each MLP's first and last Linear weight.
+In the world model Muon excludes the MLP's first and last Linear weight; in
+the encoder and decoder it includes them (PM `--pi_muon_io`).
 
 ### Reset-start sampling
 
@@ -373,6 +468,13 @@ episodes that started in it, divided by the largest return attainable over
 that episode's available horizon; unvisited bins start at 0 (hardest). The
 base mixture is 50% uniform over bins, 40% softmax(−25 × estimate), 10%
 accumulated history of that softmax.
+
+PartyMimic recipe (PM `--div_k 24`, `--div_tau 0`): the uniform share is not
+uniform over bins but over motion diversity. The one-second bins are
+clustered by k-means (24 clusters, 50 iterations, seed 0) on five standardized
+features (pelvis height mean and std, log(1 + horizontal pelvis speed), mean
+|yaw rate| and log(1 + joint speed norm)); each nonempty cluster gets equal
+mass, spread uniformly over its bins.
 
 CQ focus: 30% recent-failure focus is mixed into the base, then 15% EMA-probe
 focus into the result (59.5 / 25.5 / 15% once both have failures; empty focus

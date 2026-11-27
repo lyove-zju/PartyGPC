@@ -18,7 +18,9 @@ accepted decisions and engineering choices for every stage.
 - **Stage 1: tracker.** SuperMimic's learned-dynamics, differentiable
   imagined-return training of a reference encoder, a 16-scalar seven-level
   finite scalar quantization (FSQ) bottleneck and a sensor-conditioned
-  action decoder, using the CQ recipe
+  action decoder, using the PartyMimic recipe (structured, mirrored and
+  guarded world model, self-imitation, clipped and guarded critic, sharpened
+  training reward, diversity-balanced resets) on top of the CQ recipe
   (contact reward, policy EMA, recent-failure and probe sampling).
 - **Stage 2: generative prior.** Freeze the Stage 1 tracker and learn a
   proprioception-conditioned autoregressive distribution over its grouped

@@ -15,6 +15,7 @@ from super_gpc.tasks.tracking.mdp import kinematics as K
 
 ANCHOR = 1
 FEET = (5, 8)  # left/right_ankle_roll_link in canonical TRACKED_BODIES order
+WRISTS = (11, 14)  # left/right_wrist_hand_link
 CONTACT_Z = 0.045  # metres, ankle-roll link origin (not sole or COM)
 MAX_REWARD = 5.0
 TERMS = (
@@ -60,11 +61,21 @@ def tracking_reward(
   soft_upper: torch.Tensor,
   *,
   anchor: int = ANCHOR,
+  std_scale: float = 1.0,
+  wrist_weight: float = 0.0,
+  wrist_std_mult: float = 0.5,
 ) -> dict[str, torch.Tensor]:
   """Returns unscaled weighted terms/errors; ``total`` sums base terms only.
 
   ``anchor=0`` selects pelvis for both alignment and global anchor rewards.
   The default remains torso. Contact is deliberately not included here.
+
+  PartyMimic's training reward: ``std_scale`` multiplies the stds of the body
+  and anchor position and orientation kernels (``--std_scale``), and
+  ``wrist_weight`` adds ``wrist_weight * exp(-e / std^2)`` to ``total``, e the
+  mean squared position error of the two wrists and std the scaled body
+  position std times ``wrist_std_mult`` (``--wrist_kernel``). The defaults are
+  the SuperMimic reward, which evaluation always uses.
   """
   pos, quat = align_reference(robot, ref, anchor=anchor)
   e_pos = ((pos - robot.pos) ** 2).sum(-1).mean(-1)
@@ -75,17 +86,24 @@ def tracking_reward(
   e_aori = K.quat_angle_sq(robot.quat[..., anchor, :], ref.quat[..., anchor, :])
   rate = ((action - prev_action) ** 2).sum(-1)
   limit = (torch.relu(joint_pos - soft_upper) + torch.relu(soft_lower - joint_pos)).sum(-1)
+  pos_std, ori_std = 0.3 * std_scale, 0.4 * std_scale
   out = {
-    "body_pos": 1.0 * torch.exp(-e_pos / 0.3**2),
-    "body_ori": 1.0 * torch.exp(-e_ori / 0.4**2),
+    "body_pos": 1.0 * torch.exp(-e_pos / pos_std**2),
+    "body_ori": 1.0 * torch.exp(-e_ori / ori_std**2),
     "body_lin_vel": 1.0 * torch.exp(-e_lin / 1.0**2),
     "body_ang_vel": 1.0 * torch.exp(-e_ang / 3.14**2),
-    "anchor_pos": 0.5 * torch.exp(-e_apos / 0.3**2),
-    "anchor_ori": 0.5 * torch.exp(-e_aori / 0.4**2),
+    "anchor_pos": 0.5 * torch.exp(-e_apos / pos_std**2),
+    "anchor_ori": 0.5 * torch.exp(-e_aori / ori_std**2),
     "action_rate": -0.1 * rate,
     "joint_limit": -2.0 * limit,
   }
   out["total"] = sum(out[k] for k in TERMS)
+  if wrist_weight:
+    # Integer indices: a tuple index would build a host tensor, which CUDA graph capture rejects.
+    d = pos - robot.pos
+    e_wrist = sum((d[..., w, :] ** 2).sum(-1) for w in WRISTS) / len(WRISTS)
+    out["wrist_pos"] = wrist_weight * torch.exp(-e_wrist / (pos_std * wrist_std_mult) ** 2)
+    out["total"] = out["total"] + out["wrist_pos"]
   out["err_body_pos_m"] = torch.sqrt(((pos - robot.pos) ** 2).sum(-1)).mean(-1)
   out["err_body_ori_rad"] = torch.sqrt(K.quat_angle_sq(robot.quat, quat)).mean(-1)
   out["err_body_lin_vel"] = torch.sqrt(((ref.lin_vel - robot.lin_vel) ** 2).sum(-1)).mean(-1)
@@ -129,9 +147,11 @@ def contact_bonus(
   Add this to tracking_reward()["total"] ONLY in imagination, then multiply
   the sum by cfg.reward_scale. Real collection/evaluation stay unchanged.
   """
-  z = robot.pos[..., FEET, 2]
+  # Integer indices: a tuple index would build a host tensor, which CUDA graph
+  # capture rejects (self-imitation and --v_gcons call this outside torch.compile).
+  z = torch.stack([robot.pos[..., f, 2] for f in FEET], -1)
   c_sim = torch.sigmoid((CONTACT_Z - z) / 0.005)
-  slip = robot.lin_vel[..., FEET, :2].square().sum(-1)
+  slip = torch.stack([robot.lin_vel[..., f, :2].square().sum(-1) for f in FEET], -1)
   match = 1 - (c_sim - ref_contact).square()
   return weight * (match + ref_contact * torch.exp(-slip / 0.3**2)).mean(-1)
 
@@ -154,7 +174,10 @@ def physical_failure(
 
   Returns (failed, |dz| metres, |dgz| dimensionless).
   """
-  down = torch.tensor([0.0, 0.0, -1.0], device=robot_state.device).expand_as(robot_state[..., :3])
+  # Built on the device: a host-made constant is rejected under CUDA graph
+  # capture, where --v_gcons calls this outside torch.compile.
+  down = torch.zeros_like(robot_state[..., :3])
+  down[..., 2] = -1.0
   gz_robot = K.quat_rotate_inv(robot_state[..., 3:7], down)[..., 2]
   gz_ref = K.quat_rotate_inv(ref_state[..., 3:7], down)[..., 2]
   dz = (robot_state[..., 2] - ref_state[..., 2]).abs()

@@ -47,6 +47,7 @@ class ReturnSampler:
     probe_share: float = 0.0,
     bin_clip: torch.Tensor | None = None,
     focus_seed: int = 0,
+    uniform_probs: torch.Tensor | None = None,
   ):
     if not (0 <= recent_share <= 1 and 0 <= probe_share <= 1):
       raise ValueError("Focus shares must be in [0, 1]")
@@ -57,6 +58,9 @@ class ReturnSampler:
     self.history = torch.zeros(num_bins, device=device)
     self.alpha, self.temperature, self.mix = alpha, temperature, mix
     self.device = device
+    # PartyMimic --div_k: bin probabilities that replace the uniform share
+    # (derived from the motion library, so not part of the sampler state).
+    self.uniform_probs = None if uniform_probs is None else uniform_probs.to(device)
     self.recent_share, self.probe_share = recent_share, probe_share
     self.recent_failure = torch.zeros_like(self.estimate)
     self.probe_counts = torch.zeros_like(self.estimate)
@@ -156,7 +160,10 @@ class ReturnSampler:
 
   def sample(self, n: int) -> torch.Tensor:
     u = torch.rand(n, device=self.device)
-    uniform = torch.randint(0, self.estimate.numel(), (n,), device=self.device)
+    if self.uniform_probs is None:
+      uniform = torch.randint(0, self.estimate.numel(), (n,), device=self.device)
+    else:
+      uniform = torch.multinomial(self.uniform_probs, n, replacement=True)
     hard = torch.multinomial(self.current(), n, replacement=True)
     hist_p = self.history if self.history.sum() > 0 else torch.ones_like(self.history)
     hist = torch.multinomial(hist_p / hist_p.sum(), n, replacement=True)

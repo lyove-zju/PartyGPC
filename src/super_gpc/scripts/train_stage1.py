@@ -13,7 +13,7 @@ import argparse
 import json
 from pathlib import Path
 
-from super_gpc.tasks.tracking.rl.stage1_cfg import Stage1Cfg
+from super_gpc.tasks.tracking.rl.stage1_cfg import CQ_RECIPE, CQ_SIZES, Stage1Cfg
 from super_gpc.tasks.tracking.rl.stage1_run import Stage1Run, env_device, parse_overrides
 
 
@@ -24,21 +24,22 @@ def main() -> None:
   p.add_argument("--iterations", type=int, required=True, help="stop after this iteration")
   p.add_argument("--device", default=env_device())
   p.add_argument("--set", nargs="*", default=[], help="Stage1Cfg overrides, key=json")
+  p.add_argument(
+    "--cq-recipe",
+    action="store_true",
+    help="new run with the previous CQ recipe instead of the PartyMimic recipe",
+  )
   args = p.parse_args()
   overrides = parse_overrides(args.set)
   config_path = args.run_dir / "config.json"
   if config_path.exists():  # resume: the stored configuration is authoritative
     stored = json.loads(config_path.read_text())
-    for key in ("actor_betas", "example_clips", "reference_offsets"):
-      if key in stored:
-        stored[key] = tuple(stored[key])
-      if key in overrides:
-        overrides[key] = tuple(overrides[key])
-    cfg = Stage1Cfg(**stored)
+    overrides = {k: tuple(v) if isinstance(v, list) else v for k, v in overrides.items()}
+    cfg = Stage1Cfg.from_stored(stored)
     if any(getattr(cfg, k) != v for k, v in overrides.items()):
       raise SystemExit(f"overrides differ from stored config {config_path}")
   else:
-    cfg = Stage1Cfg(**overrides)
+    cfg = Stage1Cfg.from_dict(CQ_RECIPE | CQ_SIZES | overrides if args.cq_recipe else overrides)
     args.run_dir.mkdir(parents=True, exist_ok=True)
     config_path.write_text(json.dumps(cfg.to_dict(), indent=2))
   run = Stage1Run(cfg, args.motions, args.run_dir, args.device, args.run_dir.name)

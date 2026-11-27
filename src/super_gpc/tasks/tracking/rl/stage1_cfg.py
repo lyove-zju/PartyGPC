@@ -2,12 +2,34 @@
 
 Values in the first block are SuperMimic Table A.5 settings and decisions
 recorded in the spec; the others are engineering choices recorded in
-docs/spec.md.
+docs/spec.md. The last block is the PartyMimic recipe (defaults of
+PartyMimic's ``train.py`` at commit 0c17a63); the values in the comments
+restore the previous CQ recipe.
 """
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
+
+# Values of the PartyMimic recipe fields that reproduce the CQ recipe; a
+# configuration stored before those fields existed is read with these.
+CQ_RECIPE = dict(
+  muon_weight_decay=0.0,
+  actor_muon_io=False,
+  world_hidden=(2048, 2048, 2048),
+  world_pose_correction=False,
+  world_mirror_share=0.0,
+  world_guard=0.0,
+  sil_weight=0.0,
+  value_clip=0.0,
+  value_guard=0.0,
+  value_grad_weight=0.0,
+  reward_std_scale=1.0,
+  wrist_weight=0.0,
+  reset_clusters=0,
+)
+# The three earlier fields whose defaults the PartyMimic recipe changed.
+CQ_SIZES = dict(model_batches=10, actor_batch=4096, action_noise_std=0.1)
 
 
 @dataclass
@@ -17,13 +39,13 @@ class Stage1Cfg:
   replay_capacity: int = 1000  # steps per env, FIFO
   initial_fill_steps: int = 64  # collection-only vector steps, no model-only warm-up
   model_window: int = 8
-  model_batches: int = 10
+  model_batches: int = 5  # PartyMimic --wm_batches (CQ: 10)
   model_batch_size: int = 2048
-  actor_batch: int = 4096
+  actor_batch: int = 2048  # PartyMimic --pi_batch (CQ: 4096)
   horizon: int = 32
   critic_epochs: int = 5
   critic_minibatches: int = 4
-  action_noise_std: float = 0.1
+  action_noise_std: float = 0.0  # PartyMimic --action_noise (CQ: 0.1)
   utd: float = 0.4  # iterations per vector step -> 2 and 3 steps alternately
   lr: float = 4e-4  # CQ base rate; actor initially uses 4x this rate
   lr_floor_ratio: float = 0.03
@@ -68,6 +90,28 @@ class Stage1Cfg:
   probe_share: float = 0.15
   probe_start: int = 1000
   probe_every: int = 125
+  # --- PartyMimic recipe ---
+  muon_weight_decay: float = 0.1  # decoupled, Muon partitions only (CQ: 0)
+  actor_muon_io: bool = True  # Muon also on the encoder/decoder first and last Linear (CQ: False)
+  world_hidden: tuple[int, ...] = (1024, 1024, 1024)  # CQ: (2048, 2048, 2048)
+  # 33 learned pose corrections on top of the analytic 0.625 drift, zero-initialized
+  # output layer and PartyMimic's floors on the error normalization (CQ: False).
+  world_pose_correction: bool = True
+  world_mirror_share: float = 0.5  # share of each model batch replaced by its left-right mirror
+  world_guard: float = 5.0  # skip a model step whose loss exceeds this x its running mean (0: off)
+  sil_weight: float = 1.0  # self-imitation of recorded actions with positive advantage (0: off)
+  sil_weight_max: float = 5.0  # cap of the advantage weight, in mean |A| units
+  value_clip: float = 10.0  # bootstrap values and critic targets, return units (0: off)
+  value_guard: float = 5.0  # skip a critic step whose loss exceeds this x its running mean (0: off)
+  # Value-gradient consistency: fit grad_s V of imagined states to the BPTT
+  # gradient of their imagined return (0: off).
+  value_grad_weight: float = 0.5
+  value_grad_states: int = 4096  # states per critic minibatch
+  value_grad_epochs: int = 1  # in the minibatches of the first this many critic epochs
+  reward_std_scale: float = 0.35  # training reward: body/anchor pose kernel stds x this
+  wrist_weight: float = 0.5  # training reward: extra wrist position kernel (0: off)
+  wrist_std_mult: float = 0.5  # its std as this x the scaled body position std
+  reset_clusters: int = 24  # k-means clusters balancing the uniform reset share (0: off)
 
   def steps_for_iteration(self, iteration: int) -> int:
     return int((iteration + 1) / self.utd + 1e-9) - int(iteration / self.utd + 1e-9)
@@ -79,6 +123,33 @@ class Stage1Cfg:
     floor = self.lr_floor_ratio * base
     x = min(iteration, self.lr_decay_iterations) / self.lr_decay_iterations
     return floor + (base - floor) * 0.5 * (1 + math.cos(math.pi * x))
+
+  @property
+  def training_reward(self) -> dict:
+    """Keyword arguments of ``rewards.tracking_reward`` for the training reward."""
+    return dict(
+      anchor=self.reward_anchor,
+      std_scale=self.reward_std_scale,
+      wrist_weight=self.wrist_weight,
+      wrist_std_mult=self.wrist_std_mult,
+    )
+
+  @classmethod
+  def from_dict(cls, values: dict) -> Stage1Cfg:
+    """Field values as read from JSON: lists become tuples, absent fields keep their defaults."""
+    names = {f.name for f in fields(cls)}
+    return cls(
+      **{k: tuple(v) if k in names and isinstance(v, list) else v for k, v in values.items()}
+    )
+
+  @classmethod
+  def from_stored(cls, stored: dict) -> Stage1Cfg:
+    """A run's stored ``config.json``; one written before the PartyMimic recipe
+    existed has none of its fields and keeps the CQ recipe it was trained with,
+    and one written before value-gradient consistency keeps it off."""
+    if "world_pose_correction" not in stored:
+      return cls.from_dict(CQ_RECIPE | stored)
+    return cls.from_dict({"value_grad_weight": 0.0} | stored)
 
   def to_dict(self) -> dict:
     return asdict(self)

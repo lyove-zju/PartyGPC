@@ -105,6 +105,8 @@ class WorldModel(nn.Module):
   ``dynamics`` maps normalized (local state, executed action, normalized
   context) to normalized velocity deltas. Full-state error normalization
   retains pose supervision after analytic integration; termination is analytic.
+  With PartyMimic's structured model ``increment_dim`` also holds the pose
+  corrections and ``zero_output`` starts the model at the analytic drift.
   """
 
   def __init__(
@@ -114,6 +116,8 @@ class WorldModel(nn.Module):
     context_dim: int,
     increment_dim: int,
     state_error_dim: int,
+    hidden: tuple[int, ...] = (2048, 2048, 2048),
+    zero_output: bool = False,
   ):
     super().__init__()
     self.local_norm = Normalizer(local_dim)
@@ -121,11 +125,14 @@ class WorldModel(nn.Module):
     self.error_norm = Normalizer(state_error_dim)
     self.dynamics = mlp(
       local_dim + action_dim + context_dim,
-      (2048, 2048, 2048),
+      tuple(hidden),
       increment_dim,
       nn.SiLU,
       layer_norm=True,
     )
+    if zero_output:
+      nn.init.zeros_(self.dynamics[-1].weight)
+      nn.init.zeros_(self.dynamics[-1].bias)
 
   def increment(self, local: torch.Tensor, action: torch.Tensor, context: torch.Tensor):
     out = self.dynamics(torch.cat((self.local_norm(local), action, context), -1))

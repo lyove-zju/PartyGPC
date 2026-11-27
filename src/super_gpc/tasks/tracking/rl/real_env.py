@@ -147,6 +147,7 @@ class RealEnv:
     reward_scale: float = 1.0,
     reward_anchor: int = R.ANCHOR,
     sensor_noise: bool = True,
+    reward_shaping: dict | None = None,
   ):
     """``cuda_graphs`` replays the pure per-step torch calculations (encoder
     features, forward kinematics and rewards) and the reset-time ``set_const`` from CUDA
@@ -154,12 +155,17 @@ class RealEnv:
     ``compile_rewards`` also fuses the reward calculation with
     ``torch.compile`` (equal to eager up to FP32 rounding). Use it only where
     rewards are diagnostics, as in Stage 2; failures and observations never
-    pass through it."""
+    pass through it. ``reward_shaping`` holds further keyword arguments of
+    ``rewards.tracking_reward`` (PartyMimic's training reward); the diagnostic
+    reward stays the SuperMimic reward."""
     self.reference_offsets = O.validate_reference_offsets(reference_offsets)
     cfg = dollhouse_g1_tracking_env_cfg(
       num_envs, play=nominal_physics, reset_perturbation=reset_perturbation
     )
     self.reward_scale, self.reward_anchor = reward_scale, reward_anchor
+    self.reward_shaping = dict(reward_shaping or {})
+    # Largest unpenalized step reward, which normalizes the sampler's returns.
+    self.reward_max = R.MAX_REWARD + self.reward_shaping.get("wrist_weight", 0.0)
     self.env = ManagerBasedRlEnv(cfg, device=device)
     self.njmax = cfg.sim.njmax
     self.device, self.num_envs = device, num_envs
@@ -258,10 +264,11 @@ class RealEnv:
       self.soft_lo,
       self.soft_hi,
       anchor=self.reward_anchor,
+      **self.reward_shaping,
     )
     for key in (*R.TERMS, "total"):
       terms[key] = terms[key] * self.reward_scale
-    if self.reward_anchor == R.ANCHOR:
+    if self.reward_anchor == R.ANCHOR and not self.reward_shaping:
       terms["diagnostic"] = terms["total"] / self.reward_scale
     else:
       terms["diagnostic"] = R.tracking_reward(
@@ -358,7 +365,9 @@ class RealEnv:
         torch.full_like(start, self.episode_steps), self.lib.lengths[self.cmd.clip[ids]] - 1 - start
       ).clamp_min(1)
       normalized = self.ep_disc_return[ids] / (
-        self.reward_scale * max_discounted_return(available, self.gamma)
+        self.reward_scale
+        * (self.reward_max / R.MAX_REWARD)
+        * max_discounted_return(available, self.gamma)
       )
       out = dict(
         length=self.ep_len[ids].float(),
