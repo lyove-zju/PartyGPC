@@ -41,13 +41,78 @@ uv run miniverse version                                          # miniverse 0.
 
 依赖要从 GitHub（mjlab、dollhouse-robots）、PyPI 和 download.pytorch.org 下载。如果实验室访问不了这些地址，需要先配代理。
 
+### 2.1 下载慢，或者驱动低于 580（2026-11-29 在一台 8×RTX 4090 48 GB、驱动 550.127 / CUDA 12.4 的机器上验证过）
+
+`uv sync --frozen` 只会从锁文件里记录的原地址下载，不能直接换源。改用下面的办法：从锁文件导出带精确版本号的依赖清单，再从国内镜像安装。版本与锁文件一致，但不再核对锁文件里的哈希。
+
+```bash
+uv venv .venv --python 3.13
+uv export --frozen --extra cu130 --no-emit-project --no-hashes > /tmp/sgpc-req.txt
+uv pip install --python .venv/bin/python -r /tmp/sgpc-req.txt \
+  --index-url https://pypi.tuna.tsinghua.edu.cn/simple \
+  --extra-index-url https://mirror.sjtu.edu.cn/pytorch-wheels/cu130 \
+  --index-strategy unsafe-best-match
+uv pip install --python .venv/bin/python -e . --no-deps
+source .venv/bin/activate && export UV_NO_SYNC=1   # 之后直接用 gpc-* 命令；不要用 uv sync 或 uv run，它们会按锁文件回到 pypi.org 重新同步
+```
+
+驱动低于 580 时，torch `+cu130` 报 "NVIDIA driver ... too old"，PyPI 上的 warp-lang（用 CUDA 13 编译）报 "Insufficient CUDA driver version"。主版本号不变，只把这两个包换成 CUDA 12 编译的版本：
+
+```bash
+uv pip uninstall torch triton cuda-toolkit cuda-bindings cuda-pathfinder \
+  nvidia-cublas nvidia-cuda-cupti nvidia-cuda-nvrtc nvidia-cuda-runtime nvidia-cudnn-cu13 \
+  nvidia-cufft nvidia-cufile nvidia-curand nvidia-cusolver nvidia-cusparse nvidia-cusparselt-cu13 \
+  nvidia-nccl-cu13 nvidia-nvjitlink nvidia-nvshmem-cu13 nvidia-nvtx
+uv pip install "torch==2.14.1+cu126" \
+  --index-url https://pypi.tuna.tsinghua.edu.cn/simple \
+  --extra-index-url https://mirror.sjtu.edu.cn/pytorch-wheels/cu126 \
+  --index-strategy unsafe-best-match
+# warp 的 CUDA 12 版本只发布在 GitHub Releases 上，要求 R525 以上驱动。实验室连不上 GitHub 的发布文件服务器时，
+# 先在能访问的机器上下载，再用 scp 拷过去：
+#   https://github.com/NVIDIA/warp/releases/download/v1.19.0/warp_lang-1.19.0%2Bcu12-py3-none-manylinux_2_28_x86_64.whl
+#   大小 165,076,358 字节，sha256 f95d9581ed12663df272e45a50101b171e143fde1ef7b2433a8bfc9fba096598
+uv pip install --python .venv/bin/python --no-deps --reinstall-package warp-lang \
+  warp_lang-1.19.0+cu12-py3-none-manylinux_2_28_x86_64.whl
+```
+
+装完后检查 torch、`torch.compile`、CUDA graph 和 warp：
+
+```bash
+CUDA_VISIBLE_DEVICES=<卡号> python - <<'EOF'
+import torch, warp as wp
+print("torch", torch.__version__, "cuda", torch.version.cuda, torch.cuda.get_device_name(0))
+x = torch.randn(1024, 1024, device="cuda")
+print("torch.compile ok", float(torch.compile(lambda a: torch.relu(a @ a).sum())(x)))
+g, s, y = torch.cuda.CUDAGraph(), torch.cuda.Stream(), torch.zeros(1, device="cuda")
+with torch.cuda.stream(s):
+  y.add_(1)
+torch.cuda.synchronize()
+with torch.cuda.graph(g):
+  y.add_(1)
+g.replay(); torch.cuda.synchronize(); print("cuda graph ok", float(y))
+wp.init()
+@wp.kernel
+def k(a: wp.array(dtype=float)):
+  a[wp.tid()] = 2.0 * float(wp.tid())
+a = wp.zeros(8, dtype=float, device="cuda:0"); wp.launch(k, dim=8, inputs=[a], device="cuda:0")
+print("warp ok", a.numpy()[-1])
+EOF
+```
+
+在上面那台机器上验证过：
+- torch `2.14.1+cu126` 和 warp `1.19.0+cu12`（CUDA 12.9）都能用，四项检查全部通过。
+- Stage 1 小测试（512 env，60 个 iteration）：第一个 iteration 编译用了 883 s，之后每个 iteration 约 0.21 s；每次 eval 都有 `training_state_preserved=1`；step-60 已导出并发布。
+- 转换后的 LAFAN 数据，三个哈希与本机一致。
+
+训练运行时会把实际用到的 torch 版本（`+cu126`）记进运行目录的 `miniverse.json`。从 `a10b16d` 之后的提交起，warp-lang 的版本也会一起记录；在这之前启动的运行没有记录它，需要另外注明。
+
 ## 3. 数据
 
 转换前的 LAFAN1 G1 数据在本机 WSL 的 `~/sim2real/data/lafan`（35 MB）。LAFAN1 的许可是 CC BY-NC-ND 4.0，只能在实验室内部使用。
 
 ```bash
-# 在本机 WSL 里执行
-scp -r ~/sim2real/data/lafan <user>@<lab-host>:~/gpc-data/lafan-src
+# 在本机执行。ssh 别名写在 Windows 的 ~/.ssh/config 里，所以用 PowerShell，并通过 WSL 网络路径读取数据：
+scp -r \\wsl.localhost\Ubuntu-22.04\home\<wsl-user>\sim2real\data\lafan <lab-host>:~/gpc-data/lafan-src
 
 # 在实验室机器上执行
 cd ~/super-gpc

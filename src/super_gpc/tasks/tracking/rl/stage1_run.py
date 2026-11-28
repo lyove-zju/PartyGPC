@@ -79,6 +79,7 @@ def provenance(cfg: Stage1Cfg, motions: Path | None, device: str, examples: list
         "mjlab",
         "mujoco",
         "mujoco-warp",
+        "warp-lang",
         "torch",
         "miniverse-sdk",
         "onnx",
