@@ -1,17 +1,14 @@
 """Reference-motion corpus preparation and GPU motion library.
 
 Prepared format (one directory):
-  qpos.npy  (T, 34) float32: pelvis pos (3), WXYZ quat (4), 27 joints (action order)
-  qvel.npy  (T, 33) float32: pelvis lin vel world (3), ang vel body (3), 27 joint vel
+  qpos.npy  (T, 7 + NJ) float32: pelvis pos (3), WXYZ quat (4), NJ joints (action order)
+  qvel.npy  (T, 6 + NJ) float32: pelvis lin vel world (3), ang vel body (3), NJ joint vel
   clips.json: per clip name, group, split, offset, frames, category and source ids
   manifest.json: corpus revision, checksums, rates, layout, split rule and totals
 
-Source shards store 30 Hz ProtoMotions tensors. The probe in
-docs/spec.md shows ``dps`` uses MJCF tree joint order, ``grs``
-XYZW quaternions and ``gts[:, 0]`` the pelvis origin (FK error 2.4e-7 m), while
-stored velocities are forward differences that do not equal link-origin
-velocities. We therefore resample generalized coordinates to the 50 Hz policy
-rate and derive all velocities and body poses consistently from them.
+Sources store 30 Hz generalized coordinates (``scripts/prepare_motions.py``).
+We resample them to the 50 Hz policy rate and derive all velocities and body
+poses consistently from them.
 """
 
 from __future__ import annotations
@@ -47,39 +44,46 @@ def split_of(group: str, val_percent: int) -> str:
   return "val" if h < val_percent else "train"
 
 
-def resample_shard(data: dict, tree_to_action: np.ndarray, records: list[dict]):
-  """Resample one shard's clips to 50 Hz generalized state."""
-  lengths = data["motion_num_frames"].numpy()
-  starts = data["length_starts"].numpy()
-  root_p = data["gts"][:, 0].numpy()
-  root_q = data["grs"][:, 0].numpy()[:, [3, 0, 1, 2]]  # XYZW -> WXYZ
-  dof = data["dps"].numpy()[:, tree_to_action]
-  qpos_out, qvel_out, meta = [], [], []
-  for rec in records:
-    i = rec["outputIndex"]
-    n, s = int(lengths[i]), int(starts[i])
-    if rec["frames"] != n:
-      raise ValueError(f"frame count mismatch for {rec['filename']}")
-    duration = (n - 1) / SOURCE_HZ
-    m = int(np.floor(duration * POLICY_HZ + 1e-9)) + 1
-    src = np.arange(m) * (SOURCE_HZ / POLICY_HZ)
-    i0 = np.minimum(np.floor(src).astype(np.int64), n - 2)
-    a = (src - i0)[:, None]
-    p = root_p[s + i0] * (1 - a) + root_p[s + i0 + 1] * a
-    q = _slerp(root_q[s + i0], root_q[s + i0 + 1], a)
-    j = dof[s + i0] * (1 - a) + dof[s + i0 + 1] * a
-    dt = 1.0 / POLICY_HZ
-    v = np.gradient(p, dt, axis=0)
-    jd = np.gradient(j, dt, axis=0)
-    qt = torch.from_numpy(q).double()
-    rel = K.quat_to_rotvec(K.quat_mul(K.quat_conj(qt[:-1]), qt[1:])).numpy() / dt
-    w = np.empty_like(p)
-    w[0], w[-1] = rel[0], rel[-1]
-    w[1:-1] = 0.5 * (rel[1:] + rel[:-1])
-    qpos_out.append(np.concatenate([p, q, j], 1).astype(np.float32))
-    qvel_out.append(np.concatenate([v, w, jd], 1).astype(np.float32))
-    meta.append(m)
-  return qpos_out, qvel_out, meta
+def resample_clip(
+  root_p: np.ndarray, root_q: np.ndarray, joints: np.ndarray, source_hz: float = SOURCE_HZ
+) -> tuple[np.ndarray, np.ndarray]:
+  """One clip's generalized coordinates (pelvis position, WXYZ quaternion,
+  joints in action order) resampled to 50 Hz: linear interpolation and slerp,
+  then central-difference linear and joint velocities and body-frame
+  quaternion-log angular velocity. Returns the prepared (qpos, qvel) rows."""
+  n = len(root_p)
+  duration = (n - 1) / source_hz
+  m = int(np.floor(duration * POLICY_HZ + 1e-9)) + 1
+  src = np.arange(m) * (source_hz / POLICY_HZ)
+  i0 = np.minimum(np.floor(src).astype(np.int64), n - 2)
+  a = (src - i0)[:, None]
+  p = root_p[i0] * (1 - a) + root_p[i0 + 1] * a
+  q = _slerp(root_q[i0], root_q[i0 + 1], a)
+  j = joints[i0] * (1 - a) + joints[i0 + 1] * a
+  dt = 1.0 / POLICY_HZ
+  v = np.gradient(p, dt, axis=0)
+  jd = np.gradient(j, dt, axis=0)
+  qt = torch.from_numpy(q).double()
+  rel = K.quat_to_rotvec(K.quat_mul(K.quat_conj(qt[:-1]), qt[1:])).numpy() / dt
+  w = np.empty_like(p)
+  w[0], w[-1] = rel[0], rel[-1]
+  w[1:-1] = 0.5 * (rel[1:] + rel[:-1])
+  qpos = np.concatenate([p, q, j], 1).astype(np.float32)
+  qvel = np.concatenate([v, w, jd], 1).astype(np.float32)
+  return qpos, qvel
+
+
+def window(by_name: dict[str, dict], name: str) -> dict:
+  """The clip record of ``name``, or of ``clip@start:stop``: frames
+  [start, stop) of a longer clip as a clip of its own (switcher references)."""
+  base, _, frames = name.partition("@")
+  clip = by_name[base]
+  if not frames:
+    return clip
+  start, stop = (int(v) for v in frames.split(":"))
+  if not 0 <= start < stop - 1 < clip["frames"]:
+    raise ValueError(f"window {name} outside {clip['frames']} frames")
+  return clip | dict(name=name, offset=clip["offset"] + start, frames=stop - start)
 
 
 class MotionLibrary:
@@ -97,7 +101,7 @@ class MotionLibrary:
     clips = json.loads((directory / "clips.json").read_text())
     if clip_names is not None:
       by_name = {c["name"]: c for c in clips}
-      clips = [by_name[n] for n in clip_names]
+      clips = [window(by_name, n) for n in clip_names]
     elif split is not None:
       clips = [c for c in clips if c["split"] == split]
     qpos = np.load(directory / "qpos.npy", mmap_mode="r")
@@ -129,8 +133,8 @@ class MotionLibrary:
     qp, qv = self.qpos[row], self.qvel[row]
     if pad_zero_velocity:
       qv = torch.where(past[..., None], torch.zeros_like(qv), qv)
-    root_v, root_w, jd = qv[..., 0:3], qv[..., 3:6], qv[..., 6:33]
-    return torch.cat([qp[..., 0:7], root_v, root_w, qp[..., 7:34], jd], -1)
+    root_v, root_w, jd = qv[..., 0:3], qv[..., 3:6], qv[..., 6 : 6 + K.NJ]
+    return torch.cat([qp[..., 0:7], root_v, root_w, qp[..., 7 : 7 + K.NJ], jd], -1)
 
   def bin_features(self) -> torch.Tensor:
     """PartyMimic ``MotionLib.bin_features``, (num_bins, 5) per one-second bin:
@@ -159,7 +163,7 @@ class MotionLibrary:
         sz,
         torch.log1p(mean(self.qvel[:, :2].norm(dim=-1))),
         mean(yaw_rate.abs()),
-        torch.log1p(mean(self.qvel[:, 6:33].norm(dim=-1))),
+        torch.log1p(mean(self.qvel[:, 6 : 6 + K.NJ].norm(dim=-1))),
       ),
       -1,
     )

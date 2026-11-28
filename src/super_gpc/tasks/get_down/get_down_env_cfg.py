@@ -16,7 +16,7 @@ from mjlab.managers.event_manager import EventTermCfg
 from mjlab.sensor import ContactMatch, ContactSensorCfg
 
 from super_gpc.tasks.get_down.mdp import GetDownStarts
-from super_gpc.tasks.tracking.config.dollhouse_g1.env_cfgs import dollhouse_g1_tracking_env_cfg
+from super_gpc.tasks.tracking.config.unitree_g1_29.env_cfgs import g1_tracking_env_cfg
 from super_gpc.tasks.tracking.mdp.events import PhysicsRandomization
 from super_gpc.tasks.tracking.tracking_env_cfg import DECIMATION
 
@@ -24,7 +24,7 @@ FLOOR_SENSOR = "floor_contact"
 
 
 def dollhouse_g1_get_down_env_cfg(num_envs: int, episode_s: float) -> ManagerBasedRlEnvCfg:
-  cfg = dollhouse_g1_tracking_env_cfg(num_envs, reset_perturbation=False)
+  cfg = g1_tracking_env_cfg(num_envs, reset_perturbation=False)
   cfg.commands = {}
   cfg.events = {
     "physics": EventTermCfg(func=PhysicsRandomization, mode="reset"),

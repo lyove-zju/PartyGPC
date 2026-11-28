@@ -4,14 +4,19 @@
 
 Article: [SuperGPC: training a humanoid autoregressive motion policy fast, on one GPU](https://www.dollhouserobots.com/posts/super-gpc)
 
-Generative Pretrained Controller training for Dollhouse Robotics' custom
-27-actuator G1, built as a downstream project of
+Generative Pretrained Controller training for the Unitree G1 with 29
+actuated joints, built as a downstream project of
 [MJLab](https://github.com/mujocolab/mjlab). MJLab supplies the manager-based
 environment and MuJoCo Warp simulation; this project owns the robot-specific
 tasks and learning algorithms.
 
 The specification is [docs/spec.md](docs/spec.md). It records sources,
 accepted decisions and engineering choices for every stage.
+
+Port status: Stage 1 runs on the 29-DoF G1 with the LAFAN1 G1 retargets.
+Stage 2, the joystick CoLA and get-down still assume the earlier 27-actuator
+Dollhouse G1 (head gaze, neck and head-height terms) and do not run until
+ported. The plan is [docs/PLAN_29dof_stage1.md](docs/PLAN_29dof_stage1.md).
 
 ## Training stages
 
@@ -42,9 +47,8 @@ Python headers PyTorch's Triton kernels compile against:
 
 ```bash
 uv sync --extra cu130        # or --extra cpu
-export HF_TOKEN=...          # the motion corpora are private Hugging Face datasets
-uv run gpc-prepare-motions --source data/src --output data/motions \
-  --datasets bones-15h-basic bones-advanced bones-floor g1-getups
+# LAFAN1 G1 retargets in the sim2real/any4hdmi export format (CC BY-NC-ND 4.0: keep local)
+uv run gpc-prepare-motions --source <lafan-export> --output data/motions
 
 # Stage 1 tracker
 uv run gpc-train-stage1 --motions data/motions --run-dir runs/stage1 --iterations <N>
@@ -62,9 +66,7 @@ uv run gpc-train-get-down --prior runs/stage2/checkpoints/policy_<M>.pt \
   --motions data/motions --starts data/joystick_starts.pt --run-dir runs/get-down --iterations <L>
 ```
 
-Without `--datasets`, `gpc-prepare-motions` prepares the 50-hour corpus alone.
-Get-down takes its AMP reference clips from `bones-floor`, so its motion
-directory must include that dataset.
+The takes of subject 5 are the validation split (`--val-subjects`).
 
 Every training command resumes when re-run with the same `--run-dir`; the
 stored `config.json` is authoritative. Each script's `--help` documents its

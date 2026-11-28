@@ -7,7 +7,7 @@ Each iteration (GPC-code supervised expert-rollout loop):
    same state and time as the prior observation, its decoder drives the robot
    from those codes and the ten-frame sensor history, plus Gaussian action
    noise (sigma 1e-4). Episodes continue across iterations.
-2. One shuffled pass of minibatches over the (current 87-D sensor frame,
+2. One shuffled pass of minibatches over the (current sensor frame,
    4 packed tokens) pairs: update the observation statistics, teacher-forced
    cross-entropy with label smoothing 0.01, AdamW, global-norm clip 100.
 
@@ -58,7 +58,7 @@ def tensor_digest(tensors) -> str:
 def load_teacher(path: Path) -> tuple[Tracker, dict]:
   """Frozen teacher from a Stage 1 ``policy_state()`` file.
 
-  ``tracker`` is a ``Tracker(690, 870, 27)`` state dict with its fixed
+  ``tracker`` is a ``Tracker(O.ENCODER_DIM, O.HISTORY_DIM, O.ACTION_DIM)`` state dict with its fixed
   normalizers and ``cfg`` holds ``action_clip`` and ``reference_offsets``.
   """
   state = torch.load(path, map_location="cpu", weights_only=False)
@@ -280,7 +280,7 @@ class Collector:
     self.transitions = 0
 
   def collect(self, obs: torch.Tensor, tokens: torch.Tensor, codes_out: torch.Tensor) -> dict:
-    """Fill (T, n, 87) frames (the teacher's frame width), (T, n, 4) tokens and
+    """Fill (T, n, OBS_DIM) frames (the teacher's frame width), (T, n, 4) tokens and
     (T, n, 16) codes in place.
 
     Diagnostics accumulate on the device and are read back once per rollout,
@@ -482,7 +482,7 @@ class Stage2Trainer:
 
   # --- expert collection ---------------------------------------------------
   def collect(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """One fresh rollout: (T, N, 87) frames, (T, N, 4) tokens, (T, N, 16) codes."""
+    """One fresh rollout: (T, N, OBS_DIM) frames, (T, N, 4) tokens, (T, N, 16) codes."""
     T, n = self.cfg.rollout_steps, self.cfg.num_envs
     obs = torch.empty(T, n, O.OBS_DIM, device=self.device)
     tokens = torch.empty(T, n, P.NUM_TOKENS, dtype=torch.long, device=self.device)

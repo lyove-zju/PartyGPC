@@ -314,7 +314,7 @@ def write_start_state(
   joint_position_range: tuple[float, float],
   action_to_tree: torch.Tensor,
 ) -> None:
-  """Write env-local generalized states ``ref`` (N, 67), perturbed by uniform
+  """Write env-local generalized states ``ref`` (N, K.STATE_DIM), perturbed by uniform
   root pose, root velocity (world linear, world angular) and joint offsets,
   with joints clamped to their limits."""
   n, device = len(env_ids), ref.device
@@ -340,13 +340,15 @@ def write_start_state(
   quat = K.normalize(K.quat_mul(delta, ref[:, 3:7]))
   lin = ref[:, 7:10] + dv[:, :3]
   ang_w = K.quat_rotate(ref[:, 3:7], ref[:, 10:13]) + dv[:, 3:]
-  joint = ref[:, 13:40] + torch.empty_like(ref[:, 13:40]).uniform_(*joint_position_range)
+  joint = ref[:, K.JOINT_POS] + torch.empty_like(ref[:, K.JOINT_POS]).uniform_(
+    *joint_position_range
+  )
   limits = robot.data.joint_pos_limits[env_ids][:, action_to_tree]
   joint = torch.clamp(joint, limits[..., 0], limits[..., 1])
   q_tree = torch.empty_like(joint)
   v_tree = torch.empty_like(joint)
   q_tree[:, action_to_tree] = joint
-  v_tree[:, action_to_tree] = ref[:, 40:67]
+  v_tree[:, action_to_tree] = ref[:, K.JOINT_VEL]
   robot.write_joint_state_to_sim(q_tree, v_tree, env_ids=env_ids)
   robot.write_root_state_to_sim(torch.cat((pos, quat, lin, ang_w), -1), env_ids=env_ids)
   robot.reset(env_ids=env_ids)

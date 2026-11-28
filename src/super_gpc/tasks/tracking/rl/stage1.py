@@ -40,7 +40,7 @@ from pathlib import Path
 import mujoco
 import torch
 
-from super_gpc.asset_zoo.robots.dollhouse_g1 import dollhouse_g1_constants as G1
+from super_gpc.asset_zoo.robots.unitree_g1_29 import g1_29_constants as G1
 from super_gpc.rl import state_increments as SI
 from super_gpc.rl.networks import Critic, Tracker, WorldModel
 from super_gpc.rl.optim import MuonAdam, gated_adam_step
@@ -349,7 +349,7 @@ class Stage1Trainer:
       self.kin(ref_next),
       action,
       prev_action,
-      s_next[..., 13:40],
+      s_next[..., K.JOINT_POS],
       self.soft_lo,
       self.soft_hi,
       **self.cfg.training_reward,
@@ -1309,7 +1309,7 @@ class Stage1Trainer:
       ref = self.eval_lib.state(clip, frame + 1)
       a, prev = traj["action"][t0 + k - 1, e], traj["prev_action"][t0 + k - 1, e]
       r_pred = R.tracking_reward(
-        self.kin(s), self.kin(ref), a, prev, s[:, 13:40], self.soft_lo, self.soft_hi
+        self.kin(s), self.kin(ref), a, prev, s[:, K.JOINT_POS], self.soft_lo, self.soft_hi
       )["total"]
       r_true = traj["reward"][t0 + k - 1, e]
       bp, bt = self.kin(s, velocities=False).pos, self.kin(true, velocities=False).pos
@@ -1321,10 +1321,10 @@ class Stage1Trainer:
           K.quat_angle_sq(s[:, 3:7], true[:, 3:7]).sqrt().mean()
         ),
         f"model_heldout{tag}/joint_pos_rmse_rad_{k}step": float(
-          (s[:, 13:40] - true[:, 13:40]).pow(2).mean().sqrt()
+          (s[:, K.JOINT_POS] - true[:, K.JOINT_POS]).pow(2).mean().sqrt()
         ),
         f"model_heldout{tag}/joint_vel_rmse_{k}step": float(
-          (s[:, 40:67] - true[:, 40:67]).pow(2).mean().sqrt()
+          (s[:, K.JOINT_VEL] - true[:, K.JOINT_VEL]).pow(2).mean().sqrt()
         ),
         f"model_heldout{tag}/body_pos_err_m_{k}step": float((bp - bt).norm(dim=-1).mean()),
         f"model_heldout{tag}/reward_abs_err_{k}step": float((r_pred - r_true).abs().mean()),
@@ -1400,7 +1400,7 @@ class Stage1Trainer:
 
 
 def _gc_coords(g: torch.Tensor, q: torch.Tensor, scale) -> torch.Tensor:
-  """``--v_gcons``: a (..., 67) state gradient as 66 coordinates times the
+  """``--v_gcons``: a generalized-state gradient as STATE_DIM - 1 coordinates times the
   per-coordinate scales; the quaternion part as its pairing with body-frame
   rotations, 0.5 vec(q* g) (PartyMimic pairs rotation matrices: vee(R^T G))."""
   rot = 0.5 * K.quat_mul(K.quat_conj(q), g[..., 3:7])[..., 1:]
@@ -1409,7 +1409,7 @@ def _gc_coords(g: torch.Tensor, q: torch.Tensor, scale) -> torch.Tensor:
 
 def _gc_scale(states: torch.Tensor) -> torch.Tensor:
   """``--v_gcons``: per-coordinate std of the one-step changes along the
-  (H + 1, B, 67) imagined windows, rotations as body-frame rotation vectors."""
+  (H + 1, B, STATE_DIM) imagined windows, rotations as body-frame rotation vectors."""
   a, b = states[:-1], states[1:]
   rot = K.quat_to_rotvec(K.quat_mul(K.quat_conj(a[..., 3:7]), b[..., 3:7]))
   d = torch.cat((b[..., 0:3] - a[..., 0:3], rot, b[..., 7:] - a[..., 7:]), -1)

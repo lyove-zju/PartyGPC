@@ -27,7 +27,7 @@ import numpy as np
 import torch
 from torch import nn
 
-from super_gpc.asset_zoo.robots.dollhouse_g1 import dollhouse_g1_constants as G1
+from super_gpc.asset_zoo.robots.unitree_g1_29 import g1_29_constants as G1
 from super_gpc.rl import prior as P
 from super_gpc.rl.cola import ColaPolicy
 from super_gpc.tasks.get_down import mdp as M

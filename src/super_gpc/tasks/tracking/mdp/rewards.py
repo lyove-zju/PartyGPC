@@ -11,11 +11,14 @@ from __future__ import annotations
 
 import torch
 
+from super_gpc.asset_zoo.robots.unitree_g1_29 import g1_29_constants as G1
 from super_gpc.tasks.tracking.mdp import kinematics as K
 
-ANCHOR = 1
-FEET = (5, 8)  # left/right_ankle_roll_link in canonical TRACKED_BODIES order
-WRISTS = (11, 14)  # left/right_wrist_hand_link
+# Indices into TRACKED_BODIES, as Python ints (CUDA graph capture needs them).
+ANCHOR = G1.TRACKED_BODIES.index(G1.ANCHOR_BODY)
+FEET = tuple(G1.TRACKED_BODIES.index(f"{s}_ankle_roll_link") for s in ("left", "right"))
+WRISTS = tuple(G1.TRACKED_BODIES.index(f"{s}_wrist_yaw_link") for s in ("left", "right"))
+assert G1.TRACKED_BODIES[0] == G1.PELVIS_BODY and ANCHOR == 1
 CONTACT_Z = 0.045  # metres, ankle-roll link origin (not sole or COM)
 MAX_REWARD = 5.0
 TERMS = (

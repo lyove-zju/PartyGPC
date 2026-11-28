@@ -6,7 +6,7 @@ Our decisions, with original-GPC code defaults for details they leave open
 - The 16 seven-level FSQ codes of the frozen tracker are packed into 4 tokens
   of 4 consecutive scalars each, little-endian mixed radix over the level
   index ``code + 3`` (GPC-code ``FSQTokenization``), vocabulary 7**4 = 2401.
-- The context is ONE current 87-scalar sensor frame, normalized with running
+- The context is ONE current sensor frame (``OBS_DIM`` scalars), normalized with running
   mean/variance (statistics EMA 0.999, clamp +-5), then linear-GELU-linear to
   the model width. There is no past-step token context: autoregression runs
   only over the 4 tokens of the current control step.

@@ -1,8 +1,8 @@
 # ruff: noqa: F821
 # Miniverse controller template for the Stage 2 generative prior. The exporter
 # prepends constants (START_LABELS, RESET_STATES, JOINT_NAMES, FREE_JOINT,
-# OBS_DIM, ACTION_DIM, HISTORY, NUM_TOKENS); Miniverse supplies np, ControllerInitialState
-# and StepResult. Not imported by the package.
+# OBS_DIM, ACTION_DIM, STATE_DIM, HISTORY, NUM_TOKENS); Miniverse supplies np,
+# ControllerInitialState and StepResult. Not imported by the package.
 #
 # Each 50 Hz step runs the exported "prior" model once: it samples the four
 # grouped FSQ tokens from the current sensor frame with nucleus sampling
@@ -59,7 +59,7 @@ class Policy:
     state = np.concatenate((root, twist, np.asarray(q), np.asarray(qd)))
     if not np.isfinite(state).all():
       raise ValueError("nonfinite generalized state")
-    return state.astype(np.float32).reshape(1, 67)
+    return state.astype(np.float32).reshape(1, STATE_DIM)
 
   def step(self, step):
     data = step.sim_data
@@ -85,7 +85,7 @@ class Policy:
       }
     )
     codes = np.asarray(outputs["fsq_codes"], dtype=np.float32).reshape(1, 16)
-    target = np.asarray(outputs["position_targets"], dtype=np.float32).reshape(27)
+    target = np.asarray(outputs["position_targets"], dtype=np.float32).reshape(ACTION_DIM)
     action = np.asarray(outputs["action"], dtype=np.float32).reshape(1, ACTION_DIM)
     history = np.asarray(outputs["history"], dtype=np.float32).reshape(1, HISTORY * OBS_DIM)
     if not (np.isfinite(target).all() and np.isfinite(action).all()):

@@ -1,7 +1,7 @@
 # super-gpc training specification
 
-This repository trains generative controllers for the Dollhouse Robotics
-27-actuator G1 (`g1_body25_head2`) on MJLab. It contains four trainings:
+This repository trains generative controllers for the Unitree G1 with 29
+actuated joints (`unitree_g1_29dof`) on MJLab. It contains four trainings:
 
 1. **Stage 1 tracker** (`gpc-train-stage1`): SuperMimic learned-dynamics
    policy optimization with an FSQ encoder/decoder tracker, using the CQ
@@ -13,6 +13,12 @@ This repository trains generative controllers for the Dollhouse Robotics
 4. **Get-down RLFT** (`gpc-train-get-down`): CoLA adapters trained with an AMP
    style reward, a pelvis-height reward and floor-impact penalties, starting
    from a joystick-rollout bank.
+
+**Robot port status.** Stage 1 runs on the 29-DoF G1 and the LAFAN1 G1
+retargets. Stage 2, the joystick RLFT and get-down still describe, and in
+their code assume, the earlier 27-actuator Dollhouse G1 (`g1_body25_head2`:
+25 body joints plus head pan and tilt): head-gaze commands, neck targets,
+head-height features and wrist-hand links. They do not run until ported.
 
 This document describes what the code does with its current defaults. The
 configuration dataclasses are the authoritative values:
@@ -54,46 +60,43 @@ the tracker's latent as tokens.
 
 ## Motion data
 
-`gpc-prepare-motions` downloads pinned private Hugging Face dataset revisions,
-checks every file against the dataset's `SHA256SUMS`, and converts them to a
-prepared directory (`qpos.npy`, `qvel.npy`, `clips.json`, `manifest.json`).
+The corpus is the 40 LAFAN1 takes retargeted to the G1 (LAFAN1_Retargeting_Dataset,
+`g1` CSVs), in the export format of the sim2real/any4hdmi tools:
+`manifest.json` (`qpos_names`, `timestep` 1/30 s, `mjcf`
+`hf://elijahgalahad/g1_xmls@main/g1-mode_13_15.xml`) and
+`motions/<take>_subject<k>.npz` holding `qpos` (T, 36): pelvis position, WXYZ
+quaternion and 29 joint angles in Unitree SDK order. 264,705 source frames,
+2.45 h; clips run 102–273 s. LAFAN1 is CC BY-NC-ND 4.0: the prepared data
+stays local and out of public bundles.
 
-| Key | Dataset |
-| --- | --- |
-| `bones-50h` (default) | `dollhouserobotics/bones-seed-50hrs-dollhouse-g1@7dae6da` |
-| `bones-15h-basic` | `dollhouserobotics/dollhouse-g1-bones-15hrs-basic@940f717` |
-| `bones-advanced` | `dollhouserobotics/dollhouse-g1-bones-advanced@230a558` |
-| `bones-floor` | `dollhouserobotics/dollhouse-g1-bones-floor@164c84a` |
-| `g1-getups` | `dollhouserobotics/dollhouse-g1-getups@0079f8c` |
-| `g1-crawl` | `dollhouserobotics/dollhouse-g1-crawl@f13d344` |
+`gpc-prepare-motions --source <export> --output <dir>` maps the joints to the
+action order by name, checks the root layout, joint count and unit
+quaternions, records the SHA-256 of every source file, and writes the prepared
+directory (`qpos.npy` (T, 36), `qvel.npy` (T, 35), `clips.json`,
+`manifest.json`). The category is the take name without its index (`walk`,
+`dance`, `fallAndGetUp`, ...).
 
-Several `--datasets` keys build one union; clip names must be unique and
-categories are prefixed with the dataset key. The pinned revisions are the
-cleaned ones: clips with involuntary convulsing, acted shaking or one-frame
-joint snaps of at least 1.5 rad were removed upstream.
+The retarget model and this repository's MJCF (below) have identical joint
+names, order, ranges and axes; over 1600 sampled corpus frames the 14 tracked
+link origins differ by 0.71 mm on average and 5.0 mm at most (wrists), and no
+joint value leaves the model's range.
 
-**Source-format probe.** Every dataset stores packed 30 Hz ProtoMotions
-tensors for the 27-joint robot:
-
-- `dps` holds joint positions in canonical MJCF tree order (head pan/tilt
-  after the waist); they are reordered by name into action order (neck last).
-- `grs` holds XYZW quaternions; they are stored as WXYZ.
-- `gts[:, 0]` is the pelvis origin. Forward kinematics from root and joints
-  reproduces the stored body positions to 2.4e-7 m.
-- The stored velocities are forward differences that do not equal link-origin
-  velocities (errors up to several m/s or rad/s).
-
-We therefore resample generalized coordinates to the 50 Hz policy rate (linear
+We resample generalized coordinates to the 50 Hz policy rate (linear
 interpolation for positions and joints, slerp for orientation) and derive all
 velocities from them: central differences for linear and joint velocities and
 body-frame quaternion-log differences for angular velocity. Body poses come
 from forward kinematics of the same coordinates.
 
-**Split.** Every clip is a training clip (`VAL_PERCENT = 0`); every stage
-trains on all data. The source-group hash rule (a take and its `_M` mirror
-share a group) is kept so a nonzero percentage would still keep pairs
-together. Evaluation clips, switcher references and standing poses come from
-the training clips.
+**Split.** The seven takes of subject 5 (0.45 h) are validation clips;
+the other 33 (2.0 h) train (Decision: LAFAN1 has no held-out set, and one
+subject keeps every take type out of training). Evaluation uses half
+validation and half training clips; switcher references and standing poses
+come from the validation clips. LAFAN1 has no mirrored takes.
+
+**Switcher references.** The Miniverse motion switcher holds clips of 4–12 s.
+A longer clip contributes its first 12 s as a window `name@0:600`
+(`motion_library.window`), which the reference bank and reset states treat as
+a clip of its own.
 
 **Sampling unit.** The motion library divides each clip into one-second bins
 (50 frames); a start draws a uniform frame within a bin. Reference lookups past
@@ -103,11 +106,12 @@ a clip end hold the final pose with zero velocity (encoder windows only).
 
 ### Robot and actuation
 
-The canonical MJCF comes from the pinned `dollhouse-robots` package
-(`DollhouseRobotics/robots@62aebbf`), verified by SHA-256. Placeholder
-actuators are replaced by MJLab position actuators in the canonical
-27-actuator order, which is also the action order. Canonical passive joint
-damping (0.05) and friction loss (0.2) are kept.
+The MJCF is MJLab's own G1 model (`mjlab/asset_zoo/robots/unitree_g1/xmls/g1.xml`,
+pinned with MJLab), verified by SHA-256 (`asset_zoo/robots/unitree_g1_29`).
+It declares no actuators; MJLab adds one position actuator per joint in the
+29-joint action order (Unitree SDK order, also the MJCF joint order). It has
+no passive joint damping or friction loss (the earlier Dollhouse MJCF had
+0.05 and 0.2).
 
 | Joint group | Kp | Kd | Effort (N m) | Action scale (rad) | Source |
 | --- | --- | --- | --- | --- | --- |
@@ -115,13 +119,13 @@ damping (0.05) and friction loss (0.2) are kept.
 | Hip roll, knees | 99.098 | 6.309 | 139 | 0.3507 | BM |
 | Ankle pitch/roll, waist pitch/roll | 28.501 | 1.814 | 50 | 0.4386 | BM |
 | Shoulders, elbows, wrist roll | 14.251 | 0.907 | 25 | 0.4386 | BM |
-| Head pan, head tilt | 20 | 1.068 | 8 | 0.1 | Choice (provisional, needs hardware identification) |
+| Wrist pitch/yaw | 16.778 | 1.068 | 5 | 0.0745 | BM (4010 motor) |
 
 BM gains use a 10 Hz natural frequency, damping ratio 2 and the BM motor-group
-armatures; the action scale is 0.25 × effort / Kp. The joint target is
-`default_pose + action_scale × action`; the default pose is BeyondMimic's
-knees-bent pose (zero for the neck). Soft joint limits are 0.9 of each
-physical range (MJLab G1 default).
+armatures (equal to MJLab's and PartyMimic's G1 values); the action scale is
+0.25 × effort / Kp. The joint target is `default_pose + action_scale ×
+action`; the default pose is BeyondMimic's knees-bent pose (zero for the
+wrists). Soft joint limits are 0.9 of each physical range (MJLab G1 default).
 
 Foot contact uses MuJoCo's default critically damped contact (solref 0.02 s,
 damping ratio 1), condim 3 and priority 1 on the seven foot capsules per
@@ -174,44 +178,44 @@ by strength. Action scales stay nominal. Calibration bias enters the PD error
 through MJLab's `JointPositionAction` and the sensed joint positions;
 rewards, failures and replay use true coordinates.
 
-The realized parameters form a 113-scalar context (friction, added mass, COM,
+The realized parameters form a 121-scalar context (friction, added mass, COM,
 then bias, strength, gain and armature per actuator), normalized to [−1, 1]
 over the ranges. The world model and critic receive it; the policy does not.
 
 ### Observation and action contract
 
-Each 50 Hz sensor frame has 87 scalars, in this order:
+Each 50 Hz sensor frame has 93 scalars, in this order:
 
 | Channels | Width | Additive uniform noise half width | Source |
 | --- | --- | --- | --- |
-| Joint position (true + calibration bias) − default pose | 27 | 0.01 rad | SM Table A.1 |
-| Joint velocity | 27 | 0.5 rad/s | SM Table A.1 |
+| Joint position (true + calibration bias) − default pose | 29 | 0.01 rad | SM Table A.1 |
+| Joint velocity | 29 | 0.5 rad/s | SM Table A.1 |
 | Pelvis IMU angular velocity | 3 | 0.2 rad/s | SM Table A.1 |
 | Gravity in the pelvis frame | 3 | 0.05 | SM Table A.1 |
-| Previous executed normalized action | 27 | none | SM Table A.1 |
+| Previous executed normalized action | 29 | none | SM Table A.1 |
 
 There is no base linear velocity or position: no policy input needs state
 estimation. Noise is drawn fresh per channel and step and kept
 unchanged when the frame moves into the history. The decoder history is the
-last 10 frames, oldest first (870 scalars); at reset it is the first frame
+last 10 frames, oldest first (930 scalars); at reset it is the first frame
 repeated with zero previous action. The previous action is the executed
 command after collection noise and clipping.
 
-The action is 27 normalized joint setpoints, clipped to ±5 in collection,
-imagination and deployment alike as a numerical guard (Choice). The neck's
-±5 clip at action scale 0.1 limits head pan from the policy to ±0.5 rad.
+The action is 29 normalized joint setpoints, clipped to ±5 in collection,
+imagination and deployment alike as a numerical guard (Choice).
 
-Generalized state (67): env-local pelvis position, WXYZ quaternion, world
-linear velocity, pelvis-frame angular velocity, 27 joint positions and 27
-joint velocities in action order.
+Generalized state (71): env-local pelvis position, WXYZ quaternion, world
+linear velocity, pelvis-frame angular velocity, 29 joint positions and 29
+joint velocities in action order. Every width derives from the joint count
+(`kinematics.NJ`).
 
 ### Reference window and offsets
 
 The encoder sees ten future reference frames at policy offsets
 `0, 5, …, 45` (0–900 ms; CQ recipe, SuperMimic public-code spacing). Each
-frame has 69 scalars (690 total): torso position (3), torso orientation as the
+frame has 73 scalars (730 total): torso position (3), torso orientation as the
 first two rotation-matrix columns (6), torso linear and angular velocity
-(3 + 3), reference joint positions and velocities (27 + 27).
+(3 + 3), reference joint positions and velocities (29 + 29).
 
 The window uses BeyondMimic alignment on `torso_link`: one transform from the
 current robot and reference torso poses (robot torso XY, reference torso Z,
@@ -283,11 +287,11 @@ is no model-only warm-up.
 
 | Network | Structure | Source |
 | --- | --- | --- |
-| Encoder | 690 → 2048 → 1024 → 512 → 256 → 16, ELU | SM Table A.4 widths; 16-scalar latent is Choice |
+| Encoder | 730 → 2048 → 1024 → 512 → 256 → 16, ELU | SM Table A.4 widths; 16-scalar latent is Choice |
 | FSQ | `round(3 tanh(e))`, integers −3…3, straight-through; decoder input `codes / 3` | FSQ with 7 levels; scaling is Choice |
-| Decoder | (870 history + 16 latent) → 2048 → 1024 → 512 → 256 → 27, ELU; output layer scaled by 0.01, zero bias | SM Table A.4; init Choice |
-| Dynamics | (64 local state + 27 action + 113 context) → 3 × 1024, LayerNorm + SiLU → 66, output layer zero-initialized | PM `--wm_hidden`, `--wm_structured` (SM Table A.4 and CQ: 3 × 2048 → 33) |
-| Critic | 901 → 256 → 128 → 1, ELU; output × 100 × `reward_scale` | SM Table A.4; scale Choice |
+| Decoder | (930 history + 16 latent) → 2048 → 1024 → 512 → 256 → 29, ELU; output layer scaled by 0.01, zero bias | SM Table A.4; init Choice |
+| Dynamics | (68 local state + 29 action + 121 context) → 3 × 1024, LayerNorm + SiLU → 70, output layer zero-initialized | PM `--wm_hidden`, `--wm_structured` (SM Table A.4 and CQ: 3 × 2048 → 35) |
+| Critic | 955 → 256 → 128 → 1, ELU; output × 100 × `reward_scale` | SM Table A.4; scale Choice |
 
 Activation, normalization and initialization are not published; the choices
 above (ELU for encoder, decoder and critic; LayerNorm and SiLU for dynamics;
@@ -305,21 +309,21 @@ deployment graph.
 
 ### World model
 
-Choice following SuperMimic's public code: the dynamics MLP predicts 33
+Choice following SuperMimic's public code: the dynamics MLP predicts 35
 velocity deltas (pelvis linear and angular velocity in the current pelvis
-frame, then 27 joint velocities). Root position, quaternion and joint
+frame, then 29 joint velocities). Root position, quaternion and joint
 positions integrate analytically with the current velocity plus 0.625 of the
 delta at dt 0.02 s (`(decimation + 1) / (2 decimation)`); angular velocity is
 transported into the next pelvis frame. The
-loss is the per-step mean squared 66-channel pose/velocity error, normalized
+loss is the per-step mean squared 70-channel pose/velocity error, normalized
 by the fitted full-state error std and summed over the 8-step window. Windows
 never cross a reset or a collection gap.
 
 PartyMimic recipe (PM `--wm_structured`, `--wm_mirror`, `--wm_guard`):
 
-- **Pose corrections.** The MLP has 33 further outputs added to the analytic
+- **Pose corrections.** The MLP has 35 further outputs added to the analytic
   drift: pelvis position (heading axes), pelvis rotation vector (pelvis
-  frame) and 27 joint positions. Their regression scale is fitted on what the
+  frame) and 29 joint positions. Their regression scale is fitted on what the
   drift leaves of the one-step pose change. The output layer starts at zero,
   so the model starts as the analytic integrator.
 - **Error floors.** The error std is at least 3e-3 m (position), 5e-3 rad
@@ -328,8 +332,8 @@ PartyMimic recipe (PM `--wm_structured`, `--wm_mirror`, `--wm_guard`):
 - **Mirror augmentation.** The first half of each batch is replaced by its
   left-right mirror image (states, actions and physics context:
   `mdp/mirror.py`). The mirror reflects the world y axis, swaps left and
-  right joints and flips roll, yaw and pan joints, lateral COM offset and
-  encoder bias signs accordingly.
+  right joints and flips roll and yaw joints (pitch joints keep their sign),
+  lateral COM offset and encoder bias signs accordingly.
 - **Guard.** A model step whose loss is not finite or exceeds 5 × its running
   mean (EMA 0.99 over accepted steps) is skipped without changing weights or
   optimizer state (`guard/model_skips` counts them).
@@ -380,12 +384,12 @@ in imagination is BlinkMimic's soft failure probability:
   as its body-frame rotation pairing `0.5 vec(q* ⊗ g)`. The parameter
   gradient uses double backward through the critic MLP and a central
   difference (step 0.05 in scaled units) of the critic features along the
-  error direction. Our adaptation: the 67-channel quaternion state in place
+  error direction. Our adaptation: the 71-channel quaternion state in place
   of PartyMimic's rotation matrix. Logged as `critic/value_grad_error`,
   `critic/value_grad_cosine` and `critic/value_grad_target_sq`. A run
   configuration stored without `value_grad_weight` keeps it off.
-- Critic input (901): local state (64), normalized context (113), previous
-  action (27), encoder features (690), original-global torso anchor
+- Critic input (955): local state (68), normalized context (121), previous
+  action (29), encoder features (730), original-global torso anchor
   position/orientation errors in robot-yaw axes (6) and clip frames remaining,
   saturated at 500 and scaled to [0, 1].
 - Critic targets: SM Eq. 3 λ-returns (γ 0.99, λ 0.95) computed before fitting
@@ -406,8 +410,9 @@ SM Table A.2 per step, no dt factor, maximum unpenalized value 5:
 | Action rate | −0.1 | ‖a − a_prev‖² (normalized actions) |
 | Joint limits | −2.0 | Σ soft-limit violation |
 
-The 15 tracked link origins are pelvis, torso, head tilt link, and left/right
-hip roll, knee, ankle roll, shoulder roll, elbow and wrist hand links. There
+The 14 tracked link origins are BeyondMimic's: pelvis, torso and left/right
+hip roll, knee, ankle roll, shoulder roll, elbow and wrist yaw links, in that
+order (the reward indices assume pelvis 0 and torso 1). There
 are no contact, energy, torque or alive terms in this base reward.
 
 PartyMimic training reward (PM `--std_scale 0.35`, `--wrist_kernel 0.5`,
@@ -418,7 +423,7 @@ and the diagnostic return keep the table above:
 - The stds of the body and anchor position and orientation kernels are
   multiplied by 0.35 (0.105 m and 0.14 rad).
 - A wrist kernel `0.5 × exp(−mean ‖Δp_wrist‖² / 0.0525²)` on the two aligned
-  wrist hand links is added, so the maximum unpenalized training reward is
+  wrist yaw links is added, so the maximum unpenalized training reward is
   5.5; the return sampler normalizes by it.
 
 Recipe choices kept from CQ:

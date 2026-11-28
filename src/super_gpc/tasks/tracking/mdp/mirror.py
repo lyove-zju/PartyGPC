@@ -2,7 +2,7 @@
 
 Adapted from PartyMimic's ``src/partymimic/mirror.py`` at
 https://github.com/Roboparty/PartyMimic/tree/0c17a63 (MIT, Copyright (c) 2026
-PartyMimic authors) for this repository's 67-channel generalized state.
+PartyMimic authors) for this repository's generalized state.
 
 The mirror reflects the world y axis, M = diag(1, -1, 1): positions and linear
 velocities map to M x, rotations to M R M (quaternion (w, -x, y, -z)), angular
@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import torch
 
-from super_gpc.asset_zoo.robots.dollhouse_g1 import dollhouse_g1_constants as G1
+from super_gpc.asset_zoo.robots.unitree_g1_29 import g1_29_constants as G1
 from super_gpc.tasks.tracking.mdp.events import RANGES
 
 _FLIP = ("_roll_", "_yaw_", "_pan_")

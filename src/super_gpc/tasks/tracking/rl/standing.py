@@ -22,7 +22,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from super_gpc.asset_zoo.robots.dollhouse_g1 import dollhouse_g1_constants as G1
+from super_gpc.asset_zoo.robots.unitree_g1_29 import g1_29_constants as G1
 from super_gpc.rl.networks import Tracker
 from super_gpc.tasks.tracking.mdp import jitter as J
 from super_gpc.tasks.tracking.mdp import kinematics as K
@@ -102,12 +102,12 @@ def standing_check(
   with torch.no_grad():
     for p, pose in enumerate(poses):
       q = np.asarray(pose["qpos"], np.float64)
-      ref = torch.zeros(1, 67)
+      ref = torch.zeros(1, K.STATE_DIM)
       ref[0, 0:7] = torch.from_numpy(q[0:7]).float()
-      ref[0, 13:40] = torch.from_numpy(q[7:34]).float()
-      future = ref[:, None].expand(1, O.FUTURE, 67)
+      ref[0, K.JOINT_POS] = torch.from_numpy(q[7 : 7 + K.NJ]).float()
+      future = ref[:, None].expand(1, O.FUTURE, K.STATE_DIM)
       mujoco.mj_resetData(model, data)
-      data.qpos[0:7], data.qpos[jq] = q[0:7], q[7:34]
+      data.qpos[0:7], data.qpos[jq] = q[0:7], q[7 : 7 + K.NJ]
       data.qpos[2] += start_raise_m
       mujoco.mj_forward(model, data)
       feet0 = data.xpos[feet, :2].copy()
@@ -129,7 +129,7 @@ def standing_check(
           mujoco.mj_step(model, data)
         s1 = state()
         if i >= J.SETTLE_STEPS:
-          errs.append(float((s1[0, 13:40] - ref[0, 13:40]).square().mean().sqrt()))
+          errs.append(float((s1[0, K.JOINT_POS] - ref[0, K.JOINT_POS]).square().mean().sqrt()))
         prev = a
         if bool(R.physical_failure(s1, ref)[0]):
           fell = i + 1

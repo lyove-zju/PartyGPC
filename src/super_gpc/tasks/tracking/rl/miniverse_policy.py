@@ -1,7 +1,7 @@
 # ruff: noqa: F821
 # Miniverse controller template for the Stage 1 tracker. The exporter prepends
 # constants (MOTION_LABELS, RESET_STATES, JOINT_NAMES, FREE_JOINT, LENGTHS,
-# OBS_DIM, ACTION_DIM, HISTORY, HIGHPASS); Miniverse supplies np, ControllerInitialState
+# OBS_DIM, ACTION_DIM, STATE_DIM, HISTORY, HIGHPASS); Miniverse supplies np, ControllerInitialState
 # and StepResult. Not imported by the package.
 #
 # The exported graph owns every numeric step of the trained inference path:
@@ -54,7 +54,7 @@ class Policy:
     state = np.concatenate((root, twist, np.asarray(q), np.asarray(qd)))
     if not np.isfinite(state).all():
       raise ValueError("nonfinite generalized state")
-    return state.astype(np.float32).reshape(1, 67)
+    return state.astype(np.float32).reshape(1, STATE_DIM)
 
   def step(self, step):
     data = step.sim_data
@@ -78,15 +78,15 @@ class Policy:
         "frame": np.asarray([self.frame], dtype=np.int64),
       }
     )
-    target = np.asarray(outputs["position_targets"], dtype=np.float32).reshape(27)
+    target = np.asarray(outputs["position_targets"], dtype=np.float32).reshape(ACTION_DIM)
     action = np.asarray(outputs["action"], dtype=np.float32).reshape(1, ACTION_DIM)
     history = np.asarray(outputs["history"], dtype=np.float32).reshape(1, HISTORY * OBS_DIM)
-    reference = np.asarray(outputs["reference"], dtype=np.float32).reshape(67)
+    reference = np.asarray(outputs["reference"], dtype=np.float32).reshape(STATE_DIM)
     if not (np.isfinite(target).all() and np.isfinite(action).all()):
       raise ValueError("nonfinite policy output")
     if self.hp_x is None:
       self.hp_x = [target.copy(), target.copy()]
-      self.hp_y = [np.zeros(27), np.zeros(27)]
+      self.hp_y = [np.zeros(ACTION_DIM), np.zeros(ACTION_DIM)]
     b0, b1, b2, a1, a2 = HIGHPASS
     fast = (
       b0 * target + b1 * self.hp_x[0] + b2 * self.hp_x[1] - a1 * self.hp_y[0] - a2 * self.hp_y[1]
@@ -100,7 +100,7 @@ class Policy:
     self.last_time, self.last_motion = time, motion
     clip_frame = min(self.frame, LENGTHS[motion] - 1)
     self.frame += 1
-    joint_err = state[0, 13:40] - reference[13:40]
+    joint_err = state[0, 13 : 13 + ACTION_DIM] - reference[13 : 13 + ACTION_DIM]
     return StepResult(
       actuation=target,
       metrics={

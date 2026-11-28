@@ -13,16 +13,16 @@ import torch
 
 from super_gpc.tasks.tracking.mdp import kinematics as K
 
-# Widths of the 27-joint policy interface.
+# Widths of the policy interface, from the NJ actuated joints.
 ACTION_DIM = K.NJ
-OBS_DIM = 87
-PREV_ACTION = slice(60, 87)  # previous normalized action channels of a frame
+OBS_DIM = 3 * K.NJ + 6  # joint positions, velocities, gyro, gravity, previous action
+PREV_ACTION = slice(2 * K.NJ + 6, 3 * K.NJ + 6)  # previous normalized action channels
 HISTORY = 10
 HISTORY_DIM = HISTORY * OBS_DIM
 FUTURE = 10
-ENCODER_FRAME_DIM = 69
+ENCODER_FRAME_DIM = 15 + 2 * K.NJ  # position 3, rot6 6, velocities 6, joints
 ENCODER_DIM = FUTURE * ENCODER_FRAME_DIM
-LOCAL_STATE_DIM = 64
+LOCAL_STATE_DIM = 10 + 2 * K.NJ  # height, gravity, velocities 6, joints
 
 DEFAULT_REFERENCE_OFFSETS = tuple(range(0, 46, 5))
 
@@ -47,7 +47,7 @@ NOISE_HALF_WIDTH = (0.01, 0.5, 0.2, 0.05)
 def robot_generalized_state(
   robot, env_origins: torch.Tensor, action_to_tree: torch.Tensor
 ) -> torch.Tensor:
-  """Clean env-local generalized state (67) read from MJLab qpos/qvel.
+  """Clean env-local generalized state (``K.STATE_DIM``) read from MJLab qpos/qvel.
 
   qpos/qvel are current after a step, unlike derived body quantities, which
   MJLab leaves one substep stale until its next forward().
@@ -80,7 +80,7 @@ def actor_observation(
   encoder_bias: torch.Tensor,
   default_q: torch.Tensor,
 ) -> torch.Tensor:
-  """Clean 87-scalar proprioceptive frame.
+  """Clean proprioceptive frame (``OBS_DIM`` scalars).
 
   Joint positions are sensed with the persistent calibration bias and
   expressed relative to the default pose. Gyro and gravity use the pelvis IMU
@@ -91,7 +91,7 @@ def actor_observation(
   gravity = K.quat_rotate_inv(
     quat, torch.tensor([0.0, 0.0, -1.0], device=state.device).expand_as(state[..., :3])
   )
-  q, v = state[..., 13:40] + encoder_bias - default_q, state[..., 40:67]
+  q, v = state[..., K.JOINT_POS] + encoder_bias - default_q, state[..., K.JOINT_VEL]
   return torch.cat(
     (
       q,
@@ -109,7 +109,7 @@ def add_sensor_noise(obs: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
 
 
 def local_state(state: torch.Tensor) -> torch.Tensor:
-  """Heading- and XY-invariant physical features (64)."""
+  """Heading- and XY-invariant physical features (``LOCAL_STATE_DIM``)."""
   quat = state[..., 3:7]
   down = torch.tensor([0.0, 0.0, -1.0], device=state.device).expand_as(state[..., :3])
   return torch.cat(
@@ -118,7 +118,7 @@ def local_state(state: torch.Tensor) -> torch.Tensor:
       K.quat_rotate_inv(quat, down),
       K.quat_rotate_inv(quat, state[..., 7:10]),
       state[..., 10:13],
-      state[..., 13:67],
+      state[..., K.JOINTS],
     ),
     -1,
   )
@@ -137,10 +137,10 @@ def encoder_features(
   ref_now: torch.Tensor,
   ref_future: torch.Tensor,
 ) -> torch.Tensor:
-  """BeyondMimic-aligned future reference window (690 scalars).
+  """BeyondMimic-aligned future reference window (``ENCODER_DIM`` scalars).
 
-  ``robot_state`` and ``ref_now`` are (..., 67); ``ref_future`` holds the
-  ten configured policy-frame samples, (..., 10, 67), CQ offsets 0, 5, ..., 45.
+  ``robot_state`` and ``ref_now`` are generalized states; ``ref_future`` holds
+  the ten configured policy-frame samples, (..., 10, state), CQ offsets 0, 5, ..., 45.
   One alignment transform from the
   current robot and reference torso poses is applied to every future frame
   (not recentred per frame); results are expressed relative to the actual
@@ -160,7 +160,7 @@ def encoder_features(
   rot6 = rot6.reshape(*rel.shape[:-1], 6)
   lin = (fut.lin_vel[..., None, :] @ Mt)[..., 0, :]
   ang = (fut.ang_vel[..., None, :] @ Mt)[..., 0, :]
-  frames = torch.cat((rel, rot6, lin, ang, ref_future[..., 13:67]), -1)
+  frames = torch.cat((rel, rot6, lin, ang, ref_future[..., K.JOINTS]), -1)
   return frames.reshape(*frames.shape[:-2], ENCODER_DIM)
 
 

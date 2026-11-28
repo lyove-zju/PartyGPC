@@ -27,9 +27,10 @@ import onnx
 import torch
 from torch import nn
 
-from super_gpc.asset_zoo.robots.dollhouse_g1 import dollhouse_g1_constants as G1
+from super_gpc.asset_zoo.robots.unitree_g1_29 import g1_29_constants as G1
 from super_gpc.rl import prior as P
 from super_gpc.rl.networks import FSQ_HALF_LEVELS, Tracker
+from super_gpc.tasks.tracking.mdp import kinematics as K
 from super_gpc.tasks.tracking.mdp import observations as O
 from super_gpc.tasks.tracking.mdp.motion_library import POLICY_HZ, MotionLibrary
 from super_gpc.tasks.tracking.rl import export as E
@@ -39,17 +40,17 @@ PAST_DIM = (O.HISTORY - 1) * O.OBS_DIM
 
 
 def interface() -> tuple[tuple, tuple]:
-  """ONNX inputs and outputs: the robot state and position targets stay 27-joint;
-  ``prev_action``, ``action`` and the history have the policy width."""
+  """ONNX inputs and outputs: the generalized robot state (``K.STATE_DIM``), NJ
+  position targets and actions, and the policy history."""
   inputs = (
-    ("robot_state", "float32", [1, 67]),
+    ("robot_state", "float32", [1, K.STATE_DIM]),
     ("past_obs", "float32", [1, (O.HISTORY - 1) * O.OBS_DIM]),
     ("prev_action", "float32", [1, O.ACTION_DIM]),
     ("reset", "float32", [1, 1]),
     ("uniform", "float32", [1, P.NUM_TOKENS]),
   )
   outputs = (
-    ("position_targets", 27),
+    ("position_targets", K.NJ),
     ("action", O.ACTION_DIM),
     ("history", O.HISTORY_DIM),
     ("fsq_codes", 16),
@@ -235,6 +236,7 @@ def build_bundle(
     FREE_JOINT=E.FREE_JOINT,
     OBS_DIM=O.OBS_DIM,
     ACTION_DIM=O.ACTION_DIM,
+    STATE_DIM=K.STATE_DIM,
     HISTORY=O.HISTORY,
     NUM_TOKENS=P.NUM_TOKENS,
   )
@@ -425,7 +427,7 @@ def closed_loop_check(
       for i in range(round(seconds * POLICY_HZ)):
         result = policy.step(E._Step(data, view, commands, i))
         s = torch.from_numpy(policy.robot_state(E._Step(data, view, {}, i).sim_data))
-        obs = O.actor_observation(s, prev, torch.zeros(1, 27), default_q)
+        obs = O.actor_observation(s, prev, torch.zeros(1, K.NJ), default_q)
         hist = (
           obs.repeat(1, O.HISTORY) if hist is None else torch.cat((hist[:, O.OBS_DIM :], obs), -1)
         )

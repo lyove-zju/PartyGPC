@@ -22,7 +22,7 @@ from pathlib import Path
 
 import torch
 
-from super_gpc.asset_zoo.robots.dollhouse_g1 import dollhouse_g1_constants as G1
+from super_gpc.asset_zoo.robots.unitree_g1_29 import g1_29_constants as G1
 from super_gpc.rl import prior as P
 from super_gpc.rl.networks import FSQ_HALF_LEVELS
 from super_gpc.tasks.tracking.mdp import kinematics as K

@@ -1,6 +1,6 @@
-# super-gpc 交接文档：PartyMimic 配方移植（已完成）+ 改为 29 自由度 G1（未开始）
+# super-gpc 交接文档：PartyMimic 配方移植（已完成）+ 改为 29 自由度 G1（Stage 1 已完成）
 
-日期：2026-11-27。仓库：D:\super-gpc（DollhouseRobotics/super-gpc @ 22b9a9d），改动全部未提交。
+日期：2026-11-27（第 1 部分），2026-11-28（第 2 部分）。仓库：D:\super-gpc，远程 `partygpc` = lyove-zju/PartyGPC。第 1 部分已提交（1b032f0）。
 先读：`AGENTS.md`（不写单元测试、决策必须写进 `docs/spec.md`、ruff 2 空格缩进）和 `docs/spec.md` 的 "Stage 1 tracker" 一节。
 
 ## 1. 已完成：Stage 1 跟踪器换成 PartyMimic 配方
@@ -78,41 +78,59 @@ super-gpc 原来的 Stage 1 已经是 BlinkMimic 水平（"CQ 配方"：Muon、E
 如果新配方更差，依次试：`reward_std_scale` 0.35 → 0.6（FSQ 下可能太尖）；actor LR 衰减触发仍用未锐化的诊断回报，比 PartyMimic 触发更早；调 `sil_weight`。
 Stage 1 换了之后，Stage 2 必须用新 teacher 重训。
 
-## 2. 下一步：改成适配 29 自由度 G1（未开始）
+## 2. 29 自由度 G1：第一步（Stage 1）已完成，后续未开始
 
-### 2.1 已定方案
+计划见 `docs/PLAN_29dof_stage1.md`。所有决策都写进了 `docs/spec.md`（"Robot port status"、"Motion data"、"Robot and actuation"、观测与维度、跟踪刚体）。
 
-用实验室 PartyMimic 的 G1 常量：`D:\PartyMimic\src/partymimic/g1/g1_constants.py`（只读引用，不改 PartyMimic 源码）。
+### 2.1 已完成
 
-- `G1_JOINT_NAMES`（SDK 顺序，29 个），`JOINT_MOTORS`（wrist_pitch/yaw 是 4010 电机，5 N·m，armature 0.00425），BeyondMimic 增益（10 Hz，ζ = 2），`action_scale = 0.25·effort/Kp`。
-- `DEFAULT_JOINT_POS`；`TRACKED_BODIES` 14 个（含 `wrist_yaw_link`）。
-- `load_lafan1_csv`：四元数 xyzw，30 fps。
-- 模型文件用 mjlab 的 G1 XML（`g1mj` 路线），其脚部几何名匹配 `^(left|right)_foot[1-7]_collision$`，可以直接用 FOOT_GEOMS。需核对 mjlab XML 的执行器参数与 PartyMimic 的 `_actuators()` 一致。
+- **机器人常量**：新建 `asset_zoo/robots/unitree_g1_29/g1_29_constants.py`。
+  - 模型用 mjlab 自带的 G1 XML（随 mjlab 固定），校验 SHA-256 `febdcbef…`。
+  - 关节为 29 个，SDK 顺序；执行器按 BeyondMimic 规则，手腕 pitch/yaw 是 4010 电机，effort 5 N·m，action scale 0.0745。
+  - 默认姿态为屈膝姿态，手腕为 0。
+  - 跟踪刚体 14 个，骨盆在第 0 位、躯干在第 1 位。
+  - 16 个文件原来导入 `G1` 的地方都改成导入它。Dollhouse 常量模块还在，但已经没有文件引用。
+- **任务注册**：`config/dollhouse_g1/` 改名为 `config/unitree_g1_29/`，任务 ID 为 `Gpc-Tracking-Flat-Unitree-G1-29dof`，环境配置函数为 `g1_tracking_env_cfg`。
+- **维度推导**：所有维度都从 `kinematics.NJ`（= `G1.NUM_ACTIONS`）推导，新增切片常量 `K.JOINT_POS`、`K.JOINT_VEL`、`K.JOINTS`。实测维度：
+  - obs 93，state 71，局部状态 68，context 121
+  - encoder 帧 73（共 730），history 930，critic 955
+  - 世界模型增量 35 + 35，状态误差 70
+- **rewards.py**：`FEET` 和 `WRISTS` 改为按名字查出（结果是 (4, 7) 和 (10, 13)），`ANCHOR` 仍为 1。
+- **数据转换**：`gpc-prepare-motions` 改写为 LAFAN1 转换器，读 sim2real/any4hdmi 格式的 npz（WSL 的 `~/sim2real/data/lafan`）。
+  - Dollhouse 的 ProtoMotions 下载转换已删除。`motion_library.resample_shard` 改为按片段处理的 `resample_clip`。
+  - 划分：subject5 的 7 条作为 val（0.45 h），其余 33 条训练（2.0 h）。
+- **Miniverse 切换器**：LAFAN 片段都在 100 s 以上，而切换器只收 4–12 s 的片段。所以长片段取前 12 s 作为窗口，命名为 `name@0:600`（`motion_library.window`）。
+- **导出**：`export.write_embodiment` 改为自己生成 `<actuator>`，因为 mjlab XML 没有这个块。每个关节一个 `<joint>_actuator`，之后照常运行逐字段一致性检查。
+- **控制器模板**：`miniverse_policy.py` 和 `miniverse_prior_policy.py` 改用导出时写入的 `STATE_DIM` 和 `ACTION_DIM`，不再写死 67 和 27。
 
-### 2.2 要改的文件
+### 2.2 验证（2026-11-28，WSL RTX 5060 8 GB，torch 2.14.1+cu130）
 
-1. `dollhouse_g1_constants.py`（建议新建 G1-29 常量模块，不要原地删 Dollhouse 版）：ROBOT_ID、`verify_asset` 的 SHA、关节名（原 27 个含头部）、`_NECK`、TRACKED_BODIES（原 15 个含 head_tilt_link、wrist_hand_link）。anchor 保持 `torso_link`。
-2. `pyproject.toml` 里 `dollhouse-robots` 依赖：改为可选或替换。
-3. 维度全部改为从常量推导，不要手写新数字。预期：obs 87→93，state 67→71，context 113→121，encoder 帧 69→73，WM 33+33→35+35（需核对）。
-4. 硬编码热点（括号内为命中数）：`steering/mdp.py`(44)、`miniverse_cola_policy.py`(29)、`cola_env.py`(21)、`cola_export.py`(19)、`cola_cfg.py`(12)、`observations.py`(11)、`export.py`(9)、`state_increments.py`(8) 等。查找命令：
-   `grep -rnE "\b(27|87|67|113|69)\b|head_|gaze|NUM_ACTIONS" src --include=*.py`
-5. `mirror.py` 按关节名工作，可直接用，但 context 的切片要跟着新布局改。`rewards.py` 的 `WRISTS = (11, 14)` 是 body 索引，要按新 TRACKED_BODIES 重算。
-6. 删除头部/注视相关特征：摇杆命令 7 维 → 4 维（steering 任务）。
-7. 新写转换脚本：LAFAN1 CSV → 仓库的 prepared 格式（`qpos.npy`/`qvel.npy`/`clips.json`/`manifest.json`）。注意 LAFAN1 是 CC BY-NC-ND 许可。
-8. Miniverse 绑定了 Dollhouse 资产，风险最大；备选是只导出 ONNX。
+- 数据：40 条片段，441,140 帧（50 Hz）。最低脚踝滚转原点高度中位数 0.045 m（接触阈值是 0.045 m），没有非有限值。k-means 簇概率之和为 1。
+- 维度探针：16 个派生维度都与预期一致。正运动学与 MuJoCo 对比最大误差 1.05e-8 m。
+- 镜像：状态、context 和关节各镜像两次误差都是 0；镜像后正运动学左右对称，误差 9.8e-6 m；翻转的是 roll 和 yaw 关节，pitch 不翻转。
+- 冒烟训练 `~/gpc-runs/g29_smoke`：默认配方，512 env，seed 1，开 compile、CUDA graph 和 bf16。
+  - 150 个 iteration，每个约 0.45 s。
+  - 世界模型 loss 从 33 降到 4.6；held-out 8 步刚体误差从 52 mm 降到 22–29 mm。
+  - eval_val normalized return 从 0.066 升到 0.112；episode 长度从 0.67 s 升到 0.94 s。
+  - 每次 eval 都有 `training_state_preserved=1`。
+  - step-150 导出：parity 最大差 1.3e-7，FSQ 码完全一致；闭环最大动作差 1.8e-7。checkpoint 已发布。
+  - 续训：从 `[resume] iteration 150` 接着跑到 170，世界模型 loss 从 4.56 接着变化到 4.33 和 4.61，没有重置；step-170 也已发布。
+- 没验证的：
+  - 策略还不会站立，150 个 iteration 太短：closed-loop success 0，standing fall_fraction 1.0。
+  - 没有在浏览器里打开发布的 checkpoint 操作切换器，也没有保存 RRD 录像。
+  - 默认配方对 `--cq-recipe` 的 A/B 还没跑。
 
-### 2.3 建议顺序
+### 2.3 后续
 
-每一步都更新 `docs/spec.md` 和 README，并跑 ruff。
-
-1. 常量模块 + LAFAN1 转换器 + Stage 1。用 40 条 LAFAN1 片段在 CPU 上 smoke（跑几个 iteration + eval + resume）。
-2. Stage 2（AR prior）。
-3. 摇杆 CoLA（steering，命令 4 维）。
-4. 起身 CoLA（get-down）。
-5. 导出（先 ONNX，Miniverse 视情况而定）。
+1. 在 LAFAN1 上跑 A/B：默认配方对 `--cq-recipe`，同一 seed，各跑几千个 iteration。
+2. Stage 2（AR prior）：用新 teacher 重训。
+3. 摇杆 CoLA（steering）：去掉注视，命令改为 4 维。代码里还有 `NECK = slice(25, 27)`、`HEAD_PAN`、`head_tilt_link`，目前无法运行。
+4. get-down：`HEAD = 2`、头部高度特征，还有 `AMP_BODIES` 和手腕接触刚体里的 `head_tilt_link`、`wrist_hand_link`，目前无法运行。
+5. `pyproject.toml` 里的 `dollhouse-robots` 依赖和 Dollhouse 常量模块：确定不再需要后删除，删除后要重新生成 `uv.lock`。
 
 ## 3. 环境与坑
 
+- WSL 环境：`~/.venvs/super-gpc`（按 `uv.lock` 安装 `--extra cu130`）；冒烟训练脚本是 `~/gpc-scratch/smoke.sh NAME ITERS [--set ...]`，数据在 `~/gpc-data/lafan-g1-29`，运行目录在 `~/gpc-runs`。5060 上第一次编译约 10 分钟，之后每个 iteration 约 0.45 s（512 env）。
 - CPU smoke 环境变量：`MUJOCO_GL=disable MJLAB_WARP_QUIET=1 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=<repo>/src`。沙箱里 rerun-sdk、pyarrow、imageio-ffmpeg 装不上（磁盘），需要 stub `imageio_ffmpeg`。64 env、horizon 8 时约 10 s/iteration。
 - 数据是私有的，本地测试要用合成片段或 LAFAN1 转换结果。
 - 仓库工作区是 CRLF：看 diff 用 `git diff --ignore-cr-at-eol`；在挂载目录里用 `git --no-optional-locks`，避免残留 index.lock。

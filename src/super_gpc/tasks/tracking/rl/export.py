@@ -29,7 +29,7 @@ import torch
 import torch.multiprocessing as mp
 from torch import nn
 
-from super_gpc.asset_zoo.robots.dollhouse_g1 import dollhouse_g1_constants as G1
+from super_gpc.asset_zoo.robots.unitree_g1_29 import g1_29_constants as G1
 from super_gpc.rl.networks import Tracker
 from super_gpc.tasks.tracking.mdp import jitter as J
 from super_gpc.tasks.tracking.mdp import kinematics as K
@@ -56,10 +56,10 @@ def export_worker_init(threads: int) -> None:
 
 
 def interface() -> tuple[tuple, tuple]:
-  """ONNX inputs and outputs. The robot state, reference and position targets
-  stay 27-joint; ``prev_action``, ``action`` and the history have the policy width."""
+  """ONNX inputs and outputs: generalized states (``K.STATE_DIM``), NJ position
+  targets and actions, and the policy history."""
   inputs = (
-    ("robot_state", "float32", [1, 67]),
+    ("robot_state", "float32", [1, K.STATE_DIM]),
     ("past_obs", "float32", [1, (O.HISTORY - 1) * O.OBS_DIM]),
     ("prev_action", "float32", [1, O.ACTION_DIM]),
     ("reset", "float32", [1, 1]),
@@ -67,11 +67,11 @@ def interface() -> tuple[tuple, tuple]:
     ("frame", "int64", [1]),
   )
   outputs = (
-    ("position_targets", 27),
+    ("position_targets", K.NJ),
     ("action", O.ACTION_DIM),
     ("history", O.HISTORY_DIM),
     ("fsq_codes", 16),
-    ("reference", 67),
+    ("reference", K.STATE_DIM),
   )
   return inputs, outputs
 
@@ -87,7 +87,7 @@ def sha256(path: Path) -> str:
 def reference_bank(
   lib: MotionLibrary, reference_offsets: Sequence[int] = O.DEFAULT_REFERENCE_OFFSETS
 ) -> tuple[torch.Tensor, torch.Tensor]:
-  """(M, max_len + max_offset + 1, 67) states, padded past each clip end exactly as
+  """(M, max_len + max_offset + 1, STATE_DIM) states, padded past each clip end exactly as
   training encoder lookups pad (final pose, zero velocity)."""
   reference_offsets = O.validate_reference_offsets(reference_offsets)
   width = int(lib.lengths.max()) + max(reference_offsets) + 1
@@ -129,7 +129,7 @@ class InferenceGraph(nn.Module):
     past = keep * past_obs + reset * obs.repeat(1, O.HISTORY - 1)
     history = torch.cat((past, obs), -1)
     f = torch.minimum(frame, self.lengths[motion] - 1)
-    rows = self.bank[motion[0]][f[0] + self.offsets]  # (11, 67)
+    rows = self.bank[motion[0]][f[0] + self.offsets]  # (11, STATE_DIM)
     ref_now, ref_future = rows[None, 0], rows[None, 1:]
     features = O.encoder_features(self.kin_torso, robot_state, ref_now, ref_future)
     latent, codes, _ = self.tracker.encode(features)
@@ -148,7 +148,7 @@ def export_onnx(
   graph = graph.cpu().eval()
   inputs, outputs = interface()
   example = (
-    torch.zeros(1, 67),
+    torch.zeros(1, K.STATE_DIM),
     torch.zeros(1, (O.HISTORY - 1) * O.OBS_DIM),
     torch.zeros(1, O.ACTION_DIM),
     torch.ones(1, 1),
@@ -224,14 +224,15 @@ VELOCITY_LIMIT_KEY = "dhr.miniverse.actuator_velocity_limit."
 
 
 def write_embodiment(directory: Path, velocity_limit: float | None = None) -> list[str]:
-  """Canonical ``g1_body25_head2`` MJCF edited to the training dynamics.
+  """The pinned robot MJCF edited to the training dynamics.
 
-  Only attributes the training entity changes are edited in the canonical XML:
-  solver options, BeyondMimic armature, position-actuator gains and effort
-  limits (unclipped targets, as in training), foot friction/solref/priority
-  and the condim of non-foot collision geoms. Every compiled dynamics array is
-  then checked against MJLab's compiled training entity. Returns the canonical
-  actuator names, which are in canonical action order.
+  Only attributes the training entity changes are edited in the source XML:
+  solver options, BeyondMimic armature, foot friction/solref/priority and the
+  condim of non-foot collision geoms. The source declares no actuators; one
+  position actuator ``<joint>_actuator`` per joint is added in action order
+  with the training gains and effort limits (unclipped targets, as in
+  training). Every compiled dynamics array is then checked against MJLab's
+  compiled training entity. Returns the actuator names, in action order.
   """
   import xml.etree.ElementTree as ET
 
@@ -270,12 +271,17 @@ def write_embodiment(directory: Path, velocity_limit: float | None = None) -> li
       )
     elif re.match(r".*_collision", name):  # MJLab CollisionCfg prefix-match semantics
       geom.set("condim", "1")
-  actuators = root.find("actuator")
-  assert actuators is not None
+  if root.find("actuator") is not None:
+    raise ValueError(f"{source} declares actuators; the embodiment adds its own")
+  actuators = ET.SubElement(root, "actuator")
   names = []
-  for act in actuators:
-    a = G1.ACTUATION[act.get("joint")]
-    act.attrib.update(
+  for joint_name in G1.ACTION_JOINT_NAMES:
+    a = G1.ACTUATION[joint_name]
+    ET.SubElement(
+      actuators,
+      "position",
+      name=f"{joint_name}_actuator",
+      joint=joint_name,
       kp=repr(a.kp),
       kv=repr(a.kd),
       forcerange=f"{-a.effort_limit} {a.effort_limit}",
@@ -283,7 +289,7 @@ def write_embodiment(directory: Path, velocity_limit: float | None = None) -> li
       ctrlrange="-1000000 1000000",
       ctrllimited="false",
     )
-    names.append(act.get("name"))
+    names.append(f"{joint_name}_actuator")
   if velocity_limit is not None:
     custom = root.find("custom")
     if custom is None:
@@ -298,7 +304,7 @@ def write_embodiment(directory: Path, velocity_limit: float | None = None) -> li
   tree.write(directory / "robot.xml", encoding="utf-8", xml_declaration=True)
 
   got = mujoco.MjModel.from_xml_path(str(directory / "robot.xml"))
-  ref = Entity(G1.get_dollhouse_g1_robot_cfg()).spec.compile()
+  ref = Entity(G1.get_robot_cfg()).spec.compile()
   assert [got.geom(i).name for i in range(got.ngeom)] == [
     ref.geom(i).name for i in range(ref.ngeom)
   ]
@@ -351,20 +357,23 @@ def select_examples(
 ) -> list[str]:
   """Deterministic switcher references: per category, the first non-mirrored
   clips of 4-12 s by name hash, from the validation split when the corpus has one.
+  A longer clip contributes its first ``max_s`` seconds as a window
+  (``name@0:frames``, see ``motion_library.window``).
 
   At most ``max_total`` (the controller source must stay under 64 KiB): every
   category's first clip comes before any category's second."""
   clips = json.loads((Path(motions) / "clips.json").read_text())
   split = "val" if any(c["split"] == "val" for c in clips) else "train"
+  longest = round(max_s * POLICY_HZ)
   ranked = []
   for category in sorted({c["category"] for c in clips}):
     pool = [
-      c["name"]
+      c["name"] if c["frames"] <= longest else f"{c['name']}@0:{longest}"
       for c in clips
       if c["category"] == category
       and c["split"] == split
       and not c["mirror"]
-      and min_s * POLICY_HZ <= c["frames"] <= max_s * POLICY_HZ
+      and c["frames"] >= min_s * POLICY_HZ
     ]
     pool.sort(key=lambda n: hashlib.sha256(n.encode()).hexdigest())
     ranked += [(rank, category, name) for rank, name in enumerate(pool[:per_category])]
@@ -387,10 +396,10 @@ def reset_states(lib: MotionLibrary) -> list[dict]:
         root_linear_velocity=s[7:10].tolist(),
         root_angular_velocity=s[10:13].tolist(),  # pelvis body frame
         joint_positions={
-          n: [float(v)] for n, v in zip(G1.ACTION_JOINT_NAMES, s[13:40], strict=True)
+          n: [float(v)] for n, v in zip(G1.ACTION_JOINT_NAMES, s[K.JOINT_POS], strict=True)
         },
         joint_velocities={
-          n: [float(v)] for n, v in zip(G1.ACTION_JOINT_NAMES, s[40:67], strict=True)
+          n: [float(v)] for n, v in zip(G1.ACTION_JOINT_NAMES, s[K.JOINT_VEL], strict=True)
         },
       )
     )
@@ -431,6 +440,7 @@ def build_bundle(
     LENGTHS=[int(n) for n in lib.lengths.cpu()],
     OBS_DIM=O.OBS_DIM,
     ACTION_DIM=O.ACTION_DIM,
+    STATE_DIM=K.STATE_DIM,
     HISTORY=O.HISTORY,
     HIGHPASS=J.highpass_coefficients(POLICY_HZ),
   )
@@ -631,7 +641,7 @@ def closed_loop_check(
       result = policy.step(_Step(data, view, {"motion": [float(motion)]}, i))
       # training-code path on the same state and clean history
       s = policy_state = torch.from_numpy(policy.robot_state(_Step(data, view, {}, i).sim_data))
-      obs = O.actor_observation(s, prev_action, torch.zeros(1, 27), default_q)
+      obs = O.actor_observation(s, prev_action, torch.zeros(1, K.NJ), default_q)
       hist = (
         obs.repeat(1, O.HISTORY) if hist is None else torch.cat((hist[:, O.OBS_DIM :], obs), -1)
       )
@@ -651,14 +661,14 @@ def closed_loop_check(
       s1 = torch.from_numpy(policy.robot_state(_Step(data, view, {}, i).sim_data))
       ref1 = lib.state(clip_t, f + 1).float().cpu()
       terms = R.tracking_reward(
-        kin(s1), kin(ref1), prev_action, prev_action, s1[:, 13:40], soft_lo, soft_hi
+        kin(s1), kin(ref1), prev_action, prev_action, s1[:, K.JOINT_POS], soft_lo, soft_hi
       )
       fail, dz, dg = R.physical_failure(s1, ref1)
       errs.append(
         [
           float(terms["err_body_pos_m"]),
           float(terms["err_anchor_pos_m"]),
-          float((s1[0, 13:40] - ref1[0, 13:40]).pow(2).mean().sqrt()),
+          float((s1[0, K.JOINT_POS] - ref1[0, K.JOINT_POS]).pow(2).mean().sqrt()),
           float(terms["total"] - terms["action_rate"]),
         ]
       )

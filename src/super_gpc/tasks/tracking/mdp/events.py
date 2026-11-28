@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING
 import torch
 from mjlab.managers.event_manager import EventTermCfg, RecomputeLevel
 
-from super_gpc.asset_zoo.robots.dollhouse_g1 import dollhouse_g1_constants as G1
+from super_gpc.asset_zoo.robots.unitree_g1_29 import g1_29_constants as G1
 
 if TYPE_CHECKING:
   from mjlab.envs import ManagerBasedRlEnv

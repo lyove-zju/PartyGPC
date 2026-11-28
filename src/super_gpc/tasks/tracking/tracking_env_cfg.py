@@ -29,9 +29,9 @@ from super_gpc.tasks.tracking.mdp.events import PhysicsRandomization
 PHYSICS_DT = 0.005
 DECIMATION = 4
 EPISODE_LENGTH_S = 10.0
-# Contact (pooled per world) and per-world constraint budgets. 27 joint limits
-# and 27 friction-loss rows are always present; pyramidal foot contacts add 4
-# rows each. Peak use is logged as sim/max_nefc and sim/contacts_per_world.
+# Contact (pooled per world) and per-world constraint budgets. Active joint
+# limits add a row each; pyramidal foot contacts add 4 rows each. Peak use is
+# logged as sim/max_nefc and sim/contacts_per_world.
 NCONMAX = 64
 NJMAX = 512
 

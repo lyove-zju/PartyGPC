@@ -17,12 +17,13 @@ from __future__ import annotations
 
 import torch
 
+from super_gpc.tasks.tracking.mdp import kinematics as K
 from super_gpc.tasks.tracking.mdp import observations as O
 from super_gpc.tasks.tracking.mdp.events import CONTEXT_DIM
 
 FIELDS = {
-  "state": 67,
-  "next_state": 67,
+  "state": K.STATE_DIM,
+  "next_state": K.STATE_DIM,
   "obs": O.OBS_DIM,
   "action": O.ACTION_DIM,
   "context": CONTEXT_DIM,

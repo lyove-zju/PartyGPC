@@ -21,7 +21,7 @@ import mujoco  # noqa: E402
 from mjlab.envs import ManagerBasedRlEnv  # noqa: E402
 from mjlab.utils.nan_guard import NanGuard  # noqa: E402
 
-from super_gpc.asset_zoo.robots.dollhouse_g1 import dollhouse_g1_constants as G1  # noqa: E402
+from super_gpc.asset_zoo.robots.unitree_g1_29 import g1_29_constants as G1  # noqa: E402
 from super_gpc.rl.cuda_graph import CudaGraphed  # noqa: E402
 from super_gpc.tasks.steering import mdp as M  # noqa: E402
 from super_gpc.tasks.steering.rl.cola_cfg import ColaCfg  # noqa: E402

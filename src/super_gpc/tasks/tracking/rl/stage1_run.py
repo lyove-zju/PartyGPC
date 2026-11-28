@@ -27,7 +27,7 @@ from pathlib import Path
 
 import torch
 
-from super_gpc.asset_zoo.robots.dollhouse_g1 import dollhouse_g1_constants as G1
+from super_gpc.asset_zoo.robots.unitree_g1_29 import g1_29_constants as G1
 from super_gpc.rl.networks import Tracker, tracker_weights
 from super_gpc.tasks.tracking.mdp import observations as O
 from super_gpc.tasks.tracking.mdp.motion_library import MotionLibrary
@@ -81,7 +81,6 @@ def provenance(cfg: Stage1Cfg, motions: Path | None, device: str, examples: list
         "mujoco-warp",
         "torch",
         "miniverse-sdk",
-        "dollhouse-robots",
         "onnx",
         "onnxruntime",
       )
@@ -108,7 +107,7 @@ def provenance(cfg: Stage1Cfg, motions: Path | None, device: str, examples: list
     | {"prepared_manifest_sha256": E.sha256(motions / "manifest.json") if motions else None},
     "robot": {
       "id": G1.ROBOT_ID,
-      "robots_revision": G1.ROBOTS_REVISION,
+      "mjcf": "mjlab asset_zoo/robots/unitree_g1/xmls/g1.xml",
       "mjcf_sha256": G1.MJCF_SHA256,
     },
     "hardware": hw,

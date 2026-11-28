@@ -21,10 +21,11 @@ os.environ.setdefault("MJLAB_WARP_QUIET", "1")
 from mjlab.envs import ManagerBasedRlEnv  # noqa: E402
 from mjlab.utils.nan_guard import NanGuard  # noqa: E402
 
-from super_gpc.asset_zoo.robots.dollhouse_g1 import dollhouse_g1_constants as G1  # noqa: E402
-from super_gpc.tasks.tracking.config.dollhouse_g1.env_cfgs import (  # noqa: E402
-  dollhouse_g1_tracking_env_cfg,
+from super_gpc.asset_zoo.robots.unitree_g1_29 import g1_29_constants as G1  # noqa: E402
+from super_gpc.tasks.tracking.config.unitree_g1_29.env_cfgs import (  # noqa: E402
+  g1_tracking_env_cfg,
 )
+from super_gpc.tasks.tracking.mdp import kinematics as K  # noqa: E402
 from super_gpc.tasks.tracking.mdp import observations as O  # noqa: E402
 from super_gpc.tasks.tracking.mdp import rewards as R  # noqa: E402
 from super_gpc.tasks.tracking.mdp.commands import (  # noqa: E402
@@ -159,9 +160,7 @@ class RealEnv:
     ``rewards.tracking_reward`` (PartyMimic's training reward); the diagnostic
     reward stays the SuperMimic reward."""
     self.reference_offsets = O.validate_reference_offsets(reference_offsets)
-    cfg = dollhouse_g1_tracking_env_cfg(
-      num_envs, play=nominal_physics, reset_perturbation=reset_perturbation
-    )
+    cfg = g1_tracking_env_cfg(num_envs, play=nominal_physics, reset_perturbation=reset_perturbation)
     self.reward_scale, self.reward_anchor = reward_scale, reward_anchor
     self.reward_shaping = dict(reward_shaping or {})
     # Largest unpenalized step reward, which normalizes the sampler's returns.
@@ -260,7 +259,7 @@ class RealEnv:
       ref_b,
       action,
       prev_action,
-      s_next[:, 13:40],
+      s_next[:, K.JOINT_POS],
       self.soft_lo,
       self.soft_hi,
       anchor=self.reward_anchor,
@@ -272,7 +271,7 @@ class RealEnv:
       terms["diagnostic"] = terms["total"] / self.reward_scale
     else:
       terms["diagnostic"] = R.tracking_reward(
-        robot_b, ref_b, action, prev_action, s_next[:, 13:40], self.soft_lo, self.soft_hi
+        robot_b, ref_b, action, prev_action, s_next[:, K.JOINT_POS], self.soft_lo, self.soft_hi
       )["total"]
     return terms
 

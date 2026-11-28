@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING
 import mujoco
 import torch
 
-from super_gpc.asset_zoo.robots.dollhouse_g1 import dollhouse_g1_constants as G1
+from super_gpc.asset_zoo.robots.unitree_g1_29 import g1_29_constants as G1
 from super_gpc.tasks.tracking.mdp import kinematics as K
 from super_gpc.tasks.tracking.mdp.commands import (
   RESET_POSE_RANGE,

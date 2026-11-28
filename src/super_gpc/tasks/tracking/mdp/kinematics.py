@@ -1,13 +1,14 @@
 """Differentiable kinematics shared by references, rewards and the world model.
 
-Generalized state convention (``STATE_DIM`` = 67 scalars, env-local frame):
+Generalized state convention (``STATE_DIM`` = 13 + 2 NJ scalars, env-local
+frame; NJ = 29 actuated joints):
 
   [0:3]   pelvis position, world
   [3:7]   pelvis orientation, WXYZ unit quaternion (body to world)
   [7:10]  pelvis link-origin linear velocity, world
   [10:13] pelvis angular velocity, pelvis body frame (MuJoCo free-joint qvel)
-  [13:40] joint positions, canonical action order
-  [40:67] joint velocities, canonical action order
+  JOINT_POS (13 : 13 + NJ)        joint positions, action order
+  JOINT_VEL (13 + NJ : 13 + 2 NJ) joint velocities, action order
 
 Forward kinematics follows the compiled MJCF: child orientation = parent x
 fixed body quaternion x hinge rotation about the joint axis (all hinges sit at
@@ -24,8 +25,13 @@ import mujoco
 import numpy as np
 import torch
 
-STATE_DIM = 67
-NJ = 27
+from super_gpc.asset_zoo.robots.unitree_g1_29 import g1_29_constants as G1
+
+NJ = G1.NUM_ACTIONS
+STATE_DIM = 13 + 2 * NJ
+JOINT_POS = slice(13, 13 + NJ)
+JOINT_VEL = slice(13 + NJ, 13 + 2 * NJ)
+JOINTS = slice(13, 13 + 2 * NJ)  # joint positions then velocities
 
 
 def quat_mul(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
@@ -184,7 +190,7 @@ class Kinematics(torch.nn.Module):
 
   def forward(self, state: torch.Tensor, velocities: bool = True) -> BodyStates:
     pos0, quat0 = state[..., 0:3], normalize(state[..., 3:7])
-    q, qd = state[..., 13:40], state[..., 40:67]
+    q, qd = state[..., JOINT_POS], state[..., JOINT_VEL]
     P: list[torch.Tensor] = []
     Q: list[torch.Tensor] = []
     V: list[torch.Tensor] = []
