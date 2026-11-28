@@ -147,10 +147,42 @@ Stage 1 换了之后，Stage 2 必须用新 teacher 重训。
   - dance2 全程站立，关节误差约 0.1 rad；fallAndGetUp1 跟着参考倒下，但没有站起来，片段结束时水平偏差 5–6 m；fight1 一直站着，但水平位置漂了 1.5–2.5 m。
 - 另一段 2.56 s 的短录像（`dbb4e462-….rrd`）也在同一目录，只用了一个参考。
 
+### 2.2.3 Stage 2 冒烟训练（2026-11-28，提交 e1ed405，代码未改动）
+
+- 设置：teacher 为 `ab_pm` 的 `policy_0005000.pt`（`--teacher-status stage1`）；512 env，minibatch 512，每个 iteration 采 64 步；seed 1；先跑 400 个 iteration，再从 `resume.pt` 续训到 440。脚本是 WSL 里的 `~/gpc-scratch/s2_smoke.sh`，运行目录为 `~/gpc-runs/s2_smoke`。
+- 训练：
+  - 先验 loss 3.21 → 2.36，token 准确率 25% → 40%（第 100 → 400 个 iteration）。
+  - 生成时与 teacher 的码一致率：训练片段 14% → 22%，验证片段 14% → 16%。
+  - 每次 eval 都有 `teacher_unchanged=1` 和 `training_state_preserved=1`。
+  - 每个 iteration 约 4.5 s，显存约 4.8 GB。
+- 导出（step-400）：
+  - 32 个样本上 token 和 FSQ 码完全一致，位置目标最大差 8.9e-7。
+  - 闭环 3500 步，token 不一致 0 步；每步 ONNX 推理约 22 ms。
+  - bundle 有起始姿态（7 个）和采样种子（8 个）两个控制项。
+- 质量评估：`gpc-evaluate-stage2-quality`，8 个起点 × 4 个采样，20 s，seed 0。spec 规模是 32 × 8，这次是缩小版。
+
+| 条件 | 指标 | step-200 | step-400 |
+|---|---|---|---|
+| 不推 | 存活率 | 100% | 100% |
+| 不推 | 姿态多样性 APD（前 10 s） | 0.018 m | 0.041 m |
+| 2.4 m/s 推 | 存活率 | 72% | 72% |
+| 2.4 m/s 推 | 倒地卡死比例 | 16% | 22% |
+| 9.8 m/s 推 | 存活率 | 0% | 0% |
+| 9.8 m/s 推 | 倒地后未卡死比例 | 47% | 72% |
+
+- 浏览器检查：在 0.9.3 的训练页面里打开 step-440，操作了起始姿态 0–4 和采样种子 0–4，录像为 `~/gpc-runs/s2_smoke/recordings/8e85df44-39e3-4952-8ee0-e94570792f9d.rrd`。
+  - 录像 32.1 s，`complete: true`；先验哈希 `574b0298…` 等于 step-440 的 `prior.onnx`，底座哈希等于该运行的 `base.mini`。
+  - 9 段（起始姿态/采样种子组合）中，机器人一直站着，骨盆高 0.78–0.80 m；相对骨盆的身体平均速度 0.03–0.12 m/s；根部位移大多不到 3 cm，只有一段达到 0.83 m。用户的观察是"基本上都不动"，和这些数据一致。
+- 结论：Stage 2 的训练、eval、导出、发布、续训和浏览器演示都在 29 自由度上跑通了，但先验只学会了站立。可能的原因有三个，目前都没有验证：
+  1. 训练只有 440 个 iteration（约 1400 万次状态转移）。
+  2. teacher 太弱：只训练了 5000 个 iteration、512 个 env，不会倒地起身。
+  3. top-p 0.9 的截断在训练早期偏向最常见的码。
+  这次不能作为"先验能生成多样动作"的证据。
+
 ### 2.3 后续
 
 1. A/B 已完成（2.2.1），保留 PartyMimic 配方为默认值。以后有大显卡时，再用 4096 env 和多个 seed 复核，并检查倒地起身类片段的跟踪效果。
-2. Stage 2（AR prior）：用新 teacher 重训。
+2. Stage 2（AR prior）：流程已在 29 自由度上跑通（2.2.3），但先验还不会动。需要在实验室显卡上先训出正式的 Stage 1 teacher（4096 env），再用 1024 env 长时间训练 Stage 2。
 3. 摇杆 CoLA（steering）：去掉注视，命令改为 4 维。代码里还有 `NECK = slice(25, 27)`、`HEAD_PAN`、`head_tilt_link`，目前无法运行。
 4. get-down：`HEAD = 2`、头部高度特征，还有 `AMP_BODIES` 和手腕接触刚体里的 `head_tilt_link`、`wrist_hand_link`，目前无法运行。
 5. `pyproject.toml` 里的 `dollhouse-robots` 依赖和 Dollhouse 常量模块：确定不再需要后删除，删除后要重新生成 `uv.lock`。
