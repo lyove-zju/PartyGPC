@@ -115,14 +115,41 @@ Stage 1 换了之后，Stage 2 必须用新 teacher 重训。
   - 每次 eval 都有 `training_state_preserved=1`。
   - step-150 导出：parity 最大差 1.3e-7，FSQ 码完全一致；闭环最大动作差 1.8e-7。checkpoint 已发布。
   - 续训：从 `[resume] iteration 150` 接着跑到 170，世界模型 loss 从 4.56 接着变化到 4.33 和 4.61，没有重置；step-170 也已发布。
-- 没验证的：
-  - 策略还不会站立，150 个 iteration 太短：closed-loop success 0，standing fall_fraction 1.0。
-  - 没有在浏览器里打开发布的 checkpoint 操作切换器，也没有保存 RRD 录像。
-  - 默认配方对 `--cq-recipe` 的 A/B 还没跑。
+- 150 个 iteration 太短，策略还不会站立（closed-loop success 0，standing fall_fraction 1.0）；下面的 A/B 补上了。
+
+### 2.2.1 A/B：PartyMimic 配方 vs `--cq-recipe`（2026-11-28，提交 0f1a9b0）
+
+- 设置：同一份数据和 seed 1，512 env，actor/model batch 512，eval 每 500 个 iteration 一次（16 条片段，一半 val），各跑 5000 个 iteration，两组先后跑。脚本是 WSL 里的 `~/gpc-scratch/ab.sh`，运行目录为 `~/gpc-runs/ab_pm` 和 `~/gpc-runs/ab_cq`。
+- 结果（PM / CQ）：
+
+| 指标 | 第 2500 个 iteration | 第 5000 个 iteration |
+|---|---|---|
+| 验证集 normalized return | 0.660 / 0.563 | 0.671 / 0.599 |
+| 验证集 normalized return（EMA 策略） | 0.681 / 0.634 | 0.686 / 0.666 |
+| 验证集刚体位置误差 | 40.9 / 72.9 mm | 41.8 / 65.5 mm |
+| 训练集刚体位置误差（EMA） | 30.8 / 51.3 mm | 29.8 / 53.5 mm |
+| 验证集 success（7 条） | 100% / 86% | 86% / 86%（EMA 均为 100%） |
+| 世界模型 held-out 8 步误差 | 9.3 / 6.9 mm | 10.2 / 7.5 mm |
+| 导出闭环 success；站立测试摔倒比例 | 100% / 86%；0 / 0 | 100% / 100%；0 / 0 |
+| 每个 iteration 耗时 | 0.43 / 0.66 s | 0.41 / 0.75 s |
+
+- 第 2500 到 5000 个 iteration 之间 6 次 eval 的验证集 return 平均：PM 0.661，CQ 0.596；EMA 策略 PM 0.681，CQ 0.645。
+- 结论：在这个规模上，PartyMimic 配方的跟踪误差约为 CQ 的 60%，return 更高，速度快约 40%。CQ 的世界模型更大（3×2048），预测误差更低，但跟踪效果不如 PM。
+- 局限：只跑了一个 seed，env 只有正式训练（4096）的八分之一，验证集只有 7 条片段，success 指标分不出高下。
+
+### 2.2.2 浏览器里的 checkpoint 演示和录像
+
+- 用 `miniverse serve` 打开 `ab_pm` 发布的 step-5000，在浏览器里运行，操作了动作切换器。
+- miniverse-sdk 0.9.2 的可执行文件没有打包录像用的 `miniverse_rrd` WASM 模块（请求返回 404），所以既不能录像，也不能播放录像；0.9.3 修好了这个问题，项目已改为固定 0.9.3。
+- 录像 `~/gpc-runs/ab_pm/recordings/3ff915d0-42e2-4de5-91d1-2ffab2c7aeea.rrd`：10.7 MB，2231 帧，44.6 s，`complete: true`。
+  - 录像里的 tracker 哈希 `876fb54a…` 等于 `checkpoints/step-5000/tracker.onnx`，底座哈希 `36ef4c93…` 等于该运行的 `base.mini`。
+  - 中途切了 3 个参考：dance2_subject5 → fallAndGetUp1_subject5（13.2 s）→ fight1_subject5（32.7 s）。
+  - dance2 全程站立，关节误差约 0.1 rad；fallAndGetUp1 跟着参考倒下，但没有站起来，片段结束时水平偏差 5–6 m；fight1 一直站着，但水平位置漂了 1.5–2.5 m。
+- 另一段 2.56 s 的短录像（`dbb4e462-….rrd`）也在同一目录，只用了一个参考。
 
 ### 2.3 后续
 
-1. 在 LAFAN1 上跑 A/B：默认配方对 `--cq-recipe`，同一 seed，各跑几千个 iteration。
+1. A/B 已完成（2.2.1），保留 PartyMimic 配方为默认值。以后有大显卡时，再用 4096 env 和多个 seed 复核，并检查倒地起身类片段的跟踪效果。
 2. Stage 2（AR prior）：用新 teacher 重训。
 3. 摇杆 CoLA（steering）：去掉注视，命令改为 4 维。代码里还有 `NECK = slice(25, 27)`、`HEAD_PAN`、`head_tilt_link`，目前无法运行。
 4. get-down：`HEAD = 2`、头部高度特征，还有 `AMP_BODIES` 和手腕接触刚体里的 `head_tilt_link`、`wrist_hand_link`，目前无法运行。

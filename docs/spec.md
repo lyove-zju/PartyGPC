@@ -877,7 +877,8 @@ Per step, without dt scaling:
 ## Checkpoints and Miniverse publication
 
 Every training run, including smoke runs, is a local Miniverse run
-(`miniverse-sdk` 0.9.2). The run directory holds:
+(`miniverse-sdk` 0.9.3; 0.9.2's `miniverse serve` lacks the viewer's RRD module, so
+it can neither save nor play recordings). The run directory holds:
 
 - `config.json` (resolved configuration; authoritative on resume),
   `miniverse.json` (run binding, provenance: code and dependency revisions,
