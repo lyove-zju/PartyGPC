@@ -1,6 +1,6 @@
 # 在实验室显卡上做正式训练（29 自由度 G1，Stage 1 → Stage 2）
 
-日期：2026-11-28。代码：PartyGPC `main`（`deedaed` 及以后）。本地 5060 上的冒烟验证见 `docs/HANDOFF_29dof.md` 第 2 节。
+日期：2026-11-28，2026-11-30 改为合并数据。代码：PartyGPC `main`（`e60d4d8` 及以后）。本地 5060 上的冒烟验证见 `docs/HANDOFF_29dof.md` 第 2 节。
 
 本地 8 GB 显卡只够 512 env。spec 规定 Stage 1 用 4096 env、Stage 2 用 1024 env；按每步存的字段粗算，4096 env 光 replay 就约 6 GB。正式训练放在实验室的 RTX 5090D（32 GB）和 RTX 4090（48 GB）上。
 
@@ -30,10 +30,12 @@ command -v uv || curl -LsSf https://astral.sh/uv/install.sh | sh
 
 ## 2. 代码和依赖
 
+代码、数据和运行目录都放在 `/data/<user>/super-gpc` 下（`code`、`data`、`runs`），不占家目录。`/data` 不可写时用 `sudo mkdir -p /data/<user> && sudo chown <user>: /data/<user>`。
+
 ```bash
-git clone https://github.com/lyove-zju/PartyGPC.git ~/super-gpc   # 私有仓库需要 GitHub 凭据
-cd ~/super-gpc
-git log --oneline -1                                              # 应为 deedaed 或更新
+mkdir -p /data/<user>/super-gpc && cd /data/<user>/super-gpc
+git clone https://github.com/lyove-zju/PartyGPC.git code && cd code   # 私有仓库需要 GitHub 凭据
+git log --oneline -1                                              # 应为 e60d4d8 或更新
 uv sync --frozen --extra cu130
 uv run python -c "import torch, mjlab; print(torch.__version__, torch.cuda.get_device_name(0))"
 uv run miniverse version                                          # miniverse 0.9.3
@@ -108,34 +110,77 @@ EOF
 
 ## 3. 数据
 
-转换前的 LAFAN1 G1 数据在本机 WSL 的 `~/sim2real/data/lafan`（35 MB）。LAFAN1 的许可是 CC BY-NC-ND 4.0，只能在实验室内部使用。
+训练数据是 4 份 any4hdmi G1 重定向数据的合并（共 57 h，说明见 spec 的 Motion data 一节）：
+
+| 名称 | Hugging Face 数据集 | 片段 | 时长 | 大小 |
+|---|---|---|---|---|
+| lafan | `elijahgalahad/any4hdmi-g1-lafan` | 40 | 2.5 h | 35 MB |
+| amass | `elijahgalahad/any4hdmi-g1-amass` | 10,385 | 35.7 h | 576 MB |
+| 100style | `elijahgalahad/any4hdmi-g1-100style` | 3,573 | 18.6 h | 312 MB |
+| ground | `elijahgalahad/any4hdmi-g1-ground-motions` | 43 | 0.5 h | 11 MB |
+
+许可：LAFAN1 是 CC BY-NC-ND 4.0，100STYLE 是 CC BY 4.0，AMASS 需要在 amass.is.tue.mpg.de 注册并同意它的非商业研究许可。数据只能在实验室内部使用，不要放进公开的 bundle。
+
+**获取方式 A：在实验室机器上从镜像直接下载**（这个镜像我没能从本机验证，下载失败就用方式 B）
 
 ```bash
-# 在本机执行。ssh 别名写在 Windows 的 ~/.ssh/config 里，所以用 PowerShell，并通过 WSL 网络路径读取数据：
-scp -r \\wsl.localhost\Ubuntu-22.04\home\<wsl-user>\sim2real\data\lafan <lab-host>:~/gpc-data/lafan-src
-
-# 在实验室机器上执行
-cd ~/super-gpc
-uv run gpc-prepare-motions --source ~/gpc-data/lafan-src --output ~/gpc-data/lafan-g1-29
-grep -E '"(qposSha256|qvelSha256|clipsSha256)"' ~/gpc-data/lafan-g1-29/manifest.json
+cd /data/<user>/super-gpc/code && source .venv/bin/activate
+export HF_ENDPOINT=https://hf-mirror.com
+for k in lafan amass 100style ground-motions; do
+  python -c "
+import sys
+from huggingface_hub import snapshot_download
+snapshot_download(f'elijahgalahad/any4hdmi-g1-{sys.argv[1]}', repo_type='dataset',
+                  local_dir=f'../data/src/{sys.argv[1]}', allow_patterns=['manifest.json', 'motions/**'], max_workers=8)
+" $k
+done
+for k in lafan amass 100style ground-motions; do echo "$k $(find ../data/src/$k -name '*.npz' | wc -l)"; done   # 40 / 10385 / 3573 / 43
 ```
 
-三个哈希应与本机转换结果一致：
+**获取方式 B：从本机拷过去**（本机 WSL 的 `~/gpc-data/src` 里已经有 amass、100style、ground-motions，LAFAN 在 `~/sim2real/data/lafan`）
+
+```powershell
+# 本机 PowerShell
+ssh <lab-host> "mkdir -p /data/<user>/super-gpc/data/src"
+scp -r \\wsl.localhost\Ubuntu-22.04\home\<wsl-user>\gpc-data\src\amass <lab-host>:/data/<user>/super-gpc/data/src/
+scp -r \\wsl.localhost\Ubuntu-22.04\home\<wsl-user>\gpc-data\src\100style <lab-host>:/data/<user>/super-gpc/data/src/
+scp -r \\wsl.localhost\Ubuntu-22.04\home\<wsl-user>\gpc-data\src\ground-motions <lab-host>:/data/<user>/super-gpc/data/src/
+scp -r \\wsl.localhost\Ubuntu-22.04\home\<wsl-user>\sim2real\data\lafan <lab-host>:/data/<user>/super-gpc/data/src/lafan
+```
+
+一万多个小文件，用 scp 会比较慢。也可以先在本机 WSL 里用 `tar -C ~/gpc-data/src -czf union-src.tgz amass 100style ground-motions` 打成一个包，拷过去再解压。
+
+**转换并核对**（约 1 分钟，峰值内存约 5.5 GB，输出约 2.9 GB）
+
+```bash
+cd /data/<user>/super-gpc/code && source .venv/bin/activate && export UV_NO_SYNC=1
+gpc-prepare-motions --source lafan=../data/src/lafan amass=../data/src/amass \
+  100style=../data/src/100style ground=../data/src/ground-motions --output ../data/union-g1-29 > /dev/null
+grep -E '"(key|sourceFilesSha256|qposSha256|qvelSha256|clipsSha256)"' ../data/union-g1-29/manifest.json
+```
+
+应与本机（2026-11-29）的转换结果一致：
 
 ```
-qposSha256  5a9e85241044a9ca880b67619a514018b23994fd78b8af1c2e6621327aa991fb
-qvelSha256  03863d2efdd057976fbe4e970fa73846fd002adef62a830ee9d27b676f995f2f
-clipsSha256 fc793c14e621c4e0911dca0e3306ee7019e040b5e987279a9d27bd5ec2d1d268
+lafan     sourceFilesSha256 99f6718a3ebe17d3f4a46dbe075bc06a36e05a64505f1734ade97d744d382126
+amass     sourceFilesSha256 69b77372b9d7d2e115d64dd7e2d08bdeb7486a8d1e0a22bfbe7b0e99c4156468
+100style  sourceFilesSha256 9c435f2bcef746c27f0b2c402e6f7611e5795b94900329f176bcb7cbd757ffaa
+ground    sourceFilesSha256 34629b87099b26c314513ae65226bd296e6a1ec6b3d625e57a645855cce95dc1
+qposSha256  bdc9bfdf129a31b10d47958bdb216e8684c4de78d499b75eb0a2d86007957fae
+qvelSha256  5b446bf6023568a57d4fbafeea6bff4c9ebc7c99c84f0d917e644624cc6d1cee
+clipsSha256 07c1b895ac3ab5ae3b9cf5499147830e70ab95e9799d8b1c7d33ae3df8dfa3a1
 ```
 
-不一致时先不要训练，把输出发回来比对。
+某个来源的 `sourceFilesSha256` 不一致，说明下载到的文件和本机不同；`qposSha256` 等不一致，说明转换结果不同。不一致时先不要训练，把输出发回来比对。
+
+划分：LAFAN1 subject 5 加上其他来源 5% 的分组（按哈希）作为验证集，共 492 条片段（2.4 h），训练集 13,549 条（54.8 h）。
 
 ## 4. 浏览器查看（训练开始前启动）
 
 ```bash
 # 实验室机器，在 tmux 会话 mv 里
 tmux new -s mv
-cd ~/super-gpc && uv run miniverse serve ~/gpc-runs --port 8765
+cd /data/<user>/super-gpc/code && source .venv/bin/activate && miniverse serve ../runs --port 8765
 
 # 本机：把端口转发到 localhost，然后用浏览器打开 http://localhost:8765
 ssh -N -L 8765:127.0.0.1:8765 <user>@<lab-host>
@@ -150,55 +195,58 @@ ssh -N -L 8765:127.0.0.1:8765 <user>@<lab-host>
 ```bash
 # 4090：默认配方（PartyMimic）
 tmux new -s s1pm
-cd ~/super-gpc
-CUDA_VISIBLE_DEVICES=<4090 的编号> uv run gpc-train-stage1 \
-  --motions ~/gpc-data/lafan-g1-29 --run-dir ~/gpc-runs/s1_pm --iterations 20000 \
-  --set seed=1 2>&1 | tee -a ~/gpc-runs/s1_pm.log
+cd /data/<user>/super-gpc/code && source .venv/bin/activate && export UV_NO_SYNC=1
+CUDA_VISIBLE_DEVICES=<4090 的编号> gpc-train-stage1 \
+  --motions ../data/union-g1-29 --run-dir ../runs/s1u_pm --iterations 20000 \
+  --set seed=1 2>&1 | tee -a ../runs/s1u_pm.log
 
 # 5090D：CQ 对照组（可选）
 tmux new -s s1cq
-cd ~/super-gpc
-CUDA_VISIBLE_DEVICES=<5090D 的编号> uv run gpc-train-stage1 --cq-recipe \
-  --motions ~/gpc-data/lafan-g1-29 --run-dir ~/gpc-runs/s1_cq --iterations 20000 \
-  --set seed=1 2>&1 | tee -a ~/gpc-runs/s1_cq.log
+cd /data/<user>/super-gpc/code && source .venv/bin/activate && export UV_NO_SYNC=1
+CUDA_VISIBLE_DEVICES=<5090D 的编号> gpc-train-stage1 --cq-recipe \
+  --motions ../data/union-g1-29 --run-dir ../runs/s1u_cq --iterations 20000 \
+  --set seed=1 2>&1 | tee -a ../runs/s1u_cq.log
 ```
 
 - 其余参数都用默认值：4096 env，每 500 个 iteration eval 一次，每 1000 个 iteration 存一个 checkpoint 并发布，后台用 2 个导出进程。
 - 第一个 iteration 要编译并捕获 CUDA graph，在 5060 上花了约 10 分钟。
 - 先跑 20000 个 iteration。spec 写的是 320,000 个 iteration；先用 20000 看 eval 曲线，再决定要不要加长。
 - 加长或中断后继续：用同一条命令，只改大 `--iterations`，会从 `resume.pt` 接着跑。
-- 提前结束：`touch ~/gpc-runs/s1_pm/STOP`，程序会做完 eval、checkpoint 和 resume 后退出。
+- 提前结束：`touch ../runs/s1u_pm/STOP`，程序会做完 eval、checkpoint 和 resume 后退出。
 - 只有 24 GB 显存的卡要加 `probe_share=0`。32 GB 和 48 GB 不用加。
+- 合并数据下：启动时预计算脚接触参考约 20 s；EMA 探针环境最多 4096 个世界（`probe_max_worlds`），每次随机抽这么多 tile 来扫描。
+- 合并数据比 LAFAN 多 22 倍，20000 个 iteration 可能还没收敛。看到 `eval_val_ema/err_body_pos_m` 仍在下降时，用同一条命令把 `--iterations` 改大接着跑。
+- 上面的命令都在 `/data/<user>/super-gpc/code` 里、`source .venv/bin/activate` 之后执行；只有一张空卡时，先只跑默认配方 `s1u_pm`。
 
 开始后前 20 分钟内请把下面的输出发给我，我据此估算总耗时，并确认显存和运行没问题：
 
 ```bash
-grep -E "^\[train\]" ~/gpc-runs/s1_pm.log | tail -3      # time/iteration_s
+grep -E "^\[train\]" ../runs/s1u_pm.log | tail -3      # time/iteration_s
 nvidia-smi --query-gpu=memory.used,memory.total,utilization.gpu --format=csv
 ```
 
 要看的指标：
 - 在浏览器里看：`eval_val/err_body_pos_m`、`eval_val/normalized_return`、`eval_val_ema/*`、`model_heldout/body_pos_err_m_8step`、`fsq/unique_code_fraction`、`guard/*_skips`、`export/closed_loop_success_rate`、`standing_*/fall_fraction`。
-- 小规模的参考值：第 5000 个 iteration 时，验证集刚体误差 PM 为 42 mm、CQ 为 65 mm。
+- 参考值（只用 LAFAN、4096 env 时）：验证集 EMA 刚体误差 PM 约 33 mm、CQ 约 48 mm，训练集 PM 约 19 mm。合并数据的验证集更大、动作更多样，数字不能直接比较。
 
 ## 6. Stage 2（Stage 1 跑完以后）
 
-teacher 选 `s1_pm` 里验证集刚体误差最低的那个 `policy_*.pt`。如果差别不大，就用最新的。
+teacher 选 `s1u_pm` 里验证集刚体误差最低的那个 `policy_*.pt`。如果差别不大，就用最新的。
 
 ```bash
 tmux new -s s2
-cd ~/super-gpc
-CUDA_VISIBLE_DEVICES=<4090 的编号> uv run gpc-train-stage2 \
-  --motions ~/gpc-data/lafan-g1-29 \
-  --teacher ~/gpc-runs/s1_pm/checkpoints/policy_<N>.pt --teacher-status stage1 \
-  --run-dir ~/gpc-runs/s2_main --iterations 5000 \
-  --set seed=1 2>&1 | tee -a ~/gpc-runs/s2_main.log
+cd /data/<user>/super-gpc/code && source .venv/bin/activate && export UV_NO_SYNC=1
+CUDA_VISIBLE_DEVICES=<4090 的编号> gpc-train-stage2 \
+  --motions ../data/union-g1-29 \
+  --teacher ../runs/s1u_pm/checkpoints/policy_<N>.pt --teacher-status stage1 \
+  --run-dir ../runs/s2u_main --iterations 5000 \
+  --set seed=1 2>&1 | tee -a ../runs/s2u_main.log
 ```
 
 - 默认值：1024 env，每 200 个 iteration eval 一次，每 1000 个 iteration 存一个 checkpoint，每 1000 个 iteration 做一次完整质量评估（32 × 8，有推力）。
 - 在 5060 上用 512 env 时，每个 iteration 约 4.5 s；1024 env 会更慢一些，开始后同样请把 `time/iteration_s` 发给我。
 - 要看的指标：
-  - `quality/free/upright/10s/apd_pose_m`：多样性。冒烟时只有 0.04 m，基本不动。
+  - `quality/free/upright/10s/apd_pose_m`：多样性。只用 LAFAN 时在 0.04–0.13 m 之间波动（交接文档 2.2.5），换成合并数据后希望明显更高、更稳定。
   - `quality/free/upright/full/fall_stuck_rate`
   - `quality/push_9.8mps/upright/full/recovered_rate`
   - `gen_val/*`
