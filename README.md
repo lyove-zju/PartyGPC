@@ -13,8 +13,9 @@ tasks and learning algorithms.
 The specification is [docs/spec.md](docs/spec.md). It records sources,
 accepted decisions and engineering choices for every stage.
 
-Port status: Stage 1 runs on the 29-DoF G1 with the LAFAN1 G1 retargets.
-Stage 2, the joystick CoLA and get-down still assume the earlier 27-actuator
+Port status: Stage 1 and Stage 2 run on the 29-DoF G1 with the any4hdmi G1
+retargets (AMASS, 100STYLE, LAFAN1, ground motions; 57 h). The joystick CoLA
+and get-down still assume the earlier 27-actuator
 Dollhouse G1 (head gaze, neck and head-height terms) and do not run until
 ported. The plan is [docs/PLAN_29dof_stage1.md](docs/PLAN_29dof_stage1.md).
 
@@ -47,8 +48,8 @@ Python headers PyTorch's Triton kernels compile against:
 
 ```bash
 uv sync --extra cu130        # or --extra cpu
-# LAFAN1 G1 retargets in the sim2real/any4hdmi export format (CC BY-NC-ND 4.0: keep local)
-uv run gpc-prepare-motions --source <lafan-export> --output data/motions
+# any4hdmi G1 exports (Hugging Face elijahgalahad/any4hdmi-g1-*; keep local, see the licenses in docs/spec.md)
+uv run gpc-prepare-motions --source lafan=<lafan> amass=<amass> 100style=<100style>   ground=<ground-motions> --output data/motions
 
 # Stage 1 tracker
 uv run gpc-train-stage1 --motions data/motions --run-dir runs/stage1 --iterations <N>
@@ -66,7 +67,7 @@ uv run gpc-train-get-down --prior runs/stage2/checkpoints/policy_<M>.pt \
   --motions data/motions --starts data/joystick_starts.pt --run-dir runs/get-down --iterations <L>
 ```
 
-The takes of subject 5 are the validation split (`--val-subjects`).
+LAFAN1 subject 5 and 5% of the other source groups (by hash) form the validation split.
 
 Every training command resumes when re-run with the same `--run-dir`; the
 stored `config.json` is authoritative. Each script's `--help` documents its

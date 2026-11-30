@@ -14,11 +14,12 @@ actuated joints (`unitree_g1_29dof`) on MJLab. It contains four trainings:
    style reward, a pelvis-height reward and floor-impact penalties, starting
    from a joystick-rollout bank.
 
-**Robot port status.** Stage 1 runs on the 29-DoF G1 and the LAFAN1 G1
-retargets. Stage 2, the joystick RLFT and get-down still describe, and in
-their code assume, the earlier 27-actuator Dollhouse G1 (`g1_body25_head2`:
-25 body joints plus head pan and tilt): head-gaze commands, neck targets,
-head-height features and wrist-hand links. They do not run until ported.
+**Robot port status.** Stage 1 and Stage 2 run on the 29-DoF G1 and the
+any4hdmi G1 retargets (Motion data). The joystick RLFT and get-down still
+describe, and in their code assume, the earlier 27-actuator Dollhouse G1
+(`g1_body25_head2`: 25 body joints plus head pan and tilt): head-gaze
+commands, neck targets, head-height features and wrist-hand links. They do
+not run until ported.
 
 This document describes what the code does with its current defaults. The
 configuration dataclasses are the authoritative values:
@@ -60,26 +61,49 @@ the tracker's latent as tokens.
 
 ## Motion data
 
-The corpus is the 40 LAFAN1 takes retargeted to the G1 (LAFAN1_Retargeting_Dataset,
-`g1` CSVs), in the export format of the sim2real/any4hdmi tools:
-`manifest.json` (`qpos_names`, `timestep` 1/30 s, `mjcf`
-`hf://elijahgalahad/g1_xmls@main/g1-mode_13_15.xml`) and
-`motions/<take>_subject<k>.npz` holding `qpos` (T, 36): pelvis position, WXYZ
-quaternion and 29 joint angles in Unitree SDK order. 264,705 source frames,
-2.45 h; clips run 102–273 s. LAFAN1 is CC BY-NC-ND 4.0: the prepared data
-stays local and out of public bundles.
+The corpus is a union of G1 29-DoF retargets in the any4hdmi export format
+(Hugging Face collection `elijahgalahad/any4hdmi`, listed in the Party OS
+dataset table): `manifest.json` (`qpos_names`, `timestep`, `mjcf`
+`hf://elijahgalahad/g1_xmls@main/g1-mode_13_15.xml`) and `motions/**/*.npz`
+holding `qpos` (T, 36): pelvis position, WXYZ quaternion and 29 joint angles
+in Unitree SDK order. Every source has the same layout and retarget model.
 
-`gpc-prepare-motions --source <export> --output <dir>` maps the joints to the
-action order by name, checks the root layout, joint count and unit
-quaternions, records the SHA-256 of every source file, and writes the prepared
+| Key | Source | Clips | Hours | Rate | License |
+| --- | --- | --- | --- | --- | --- |
+| `amass` | `any4hdmi-g1-amass` (19 AMASS subsets, chunks of up to 20 s) | 10,385 | 35.7 | 50 Hz | AMASS registration, non-commercial research |
+| `100style` | `any4hdmi-g1-100style` (100 styles, chunks of up to 20 s) | 3,573 | 18.6 | 50 Hz | CC BY 4.0 |
+| `lafan` | `any4hdmi-g1-lafan` (LAFAN1_Retargeting_Dataset `g1` CSVs) | 40 | 2.5 | 30 Hz | CC BY-NC-ND 4.0 |
+| `ground` | `any4hdmi-g1-ground-motions` | 43 | 0.5 | 50 Hz | as published |
+
+57.3 hours in total (Decision: the LAFAN1-only corpus, 2 h, made the Stage 2
+prior overfit its 33 training clips; see `docs/HANDOFF_29dof.md`). The
+`any4hdmi-g1-motiondecode-*` sets are kept out of training as held-out
+evaluation data, as Party OS uses them. Prepared data stays local and out of
+public bundles.
+
+`gpc-prepare-motions --source KEY=DIR ... --output <dir>` maps the joints to
+the action order by name, checks the root layout, joint count, finite values
+and unit quaternions, excludes clips shorter than 1 s, records each source's
+manifest hash and a hash over all its file hashes, and writes the prepared
 directory (`qpos.npy` (T, 36), `qvel.npy` (T, 35), `clips.json`,
-`manifest.json`). The category is the take name without its index (`walk`,
-`dance`, `fallAndGetUp`, ...).
+`manifest.json`). Clips are named `KEY/<path under motions/>`. The category is
+`KEY/<first directory>` (AMASS subset, 100STYLE style, LAFAN1 take type).
+The source group, which keeps related clips in one split, is the LAFAN1 take,
+otherwise the directory of the file (AMASS `<subset>/<subject>`, 100STYLE
+`<style>`) or the take name without its chunk suffix. No clip was excluded.
 
 The retarget model and this repository's MJCF (below) have identical joint
-names, order, ranges and axes; over 1600 sampled corpus frames the 14 tracked
+names, order, ranges and axes; over 1600 sampled LAFAN1 frames the 14 tracked
 link origins differ by 0.71 mm on average and 5.0 mm at most (wrists), and no
 joint value leaves the model's range.
+
+Reference quality scan (Choice: no further filtering). No clip has a joint
+more than 0.05 rad beyond its range for over 5% of its frames; clips with both
+feet more than 5 cm above the floor for over 30% of frames are 0.2% (100STYLE)
+and 0.7% (AMASS) of the hours. Clips whose pelvis ever drops below 0.5 m are
+7.8% of AMASS (35% of BMLmovi), 46% of LAFAN1 and all of `ground`: floor,
+kneeling and get-up motions, plus some chair sitting that flat-ground
+tracking cannot reproduce. Party OS trains on these exports as published.
 
 We resample generalized coordinates to the 50 Hz policy rate (linear
 interpolation for positions and joints, slerp for orientation) and derive all
@@ -87,11 +111,13 @@ velocities from them: central differences for linear and joint velocities and
 body-frame quaternion-log differences for angular velocity. Body poses come
 from forward kinematics of the same coordinates.
 
-**Split.** The seven takes of subject 5 (0.45 h) are validation clips;
-the other 33 (2.0 h) train (Decision: LAFAN1 has no held-out set, and one
-subject keeps every take type out of training). Evaluation uses half
-validation and half training clips; switcher references and standing poses
-come from the validation clips. LAFAN1 has no mirrored takes.
+**Split.** LAFAN1 takes of subject 5 are validation clips (one subject keeps
+every take type out of training). For the other sources a source group is
+validation when `sha256(KEY/group)[:8] mod 100 < 5`. Union: 13,549 training
+clips (54.8 h, 468 groups) and 492 validation clips (2.4 h, 35 groups).
+Evaluation uses half validation and half training clips; switcher references
+and standing poses come from the validation clips. No source has mirrored
+takes.
 
 **Switcher references.** The Miniverse motion switcher holds clips of 4–12 s.
 A longer clip contributes its first 12 s as a window `name@0:600`
@@ -493,10 +519,16 @@ falls back to its input).
   one tile per 300 reference frames with a random lead of 200–450 frames,
   20 side steps per training update. Counts fade by 0.7 per completed sweep
   and spread over the failure bin and ten preceding bins. The probe
-  environment has one world per tile, so it grows with the corpus.
+  environment has one world per tile up to `probe_max_worlds` (4096;
+  Decision): a larger corpus sweeps a fresh random subset of that many tiles
+  each time (the 57 h union has 40,461 tiles; LAFAN1 alone had about 1,500,
+  so its runs are unchanged).
 
 ### Engineering throughput choices
 
+- Reference foot contacts are precomputed with forward kinematics on batches
+  of whole clips (2^18 frames), equal to the per-clip calculation; the 57 h
+  union takes 18 s instead of about 21 minutes.
 - The imagined step is fused with `torch.compile`.
 - With `cuda_graphs`, each model update and each actor+critic update replays
   one CUDA graph (sampling included); per-step encoder features, rewards and

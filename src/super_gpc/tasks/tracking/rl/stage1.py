@@ -239,9 +239,12 @@ class Stage1Trainer:
         ]
       )
       self.probe_policy = copy.deepcopy(self.ema)
+      # One world per tile up to probe_max_worlds; a larger corpus sweeps a
+      # fresh random subset of that many tiles each time.
+      self.probe_worlds = min(len(self.probe_tiles), cfg.probe_max_worlds)
       with torch.random.fork_rng(devices=devices):
         self.probe_env = RealEnv(
-          len(self.probe_tiles),
+          self.probe_worlds,
           device,
           self.lib,
           None,
@@ -270,15 +273,36 @@ class Stage1Trainer:
     self._log_clock, self._log_iteration = time.perf_counter(), 0
 
   # --- precision and learning-rate plumbing --------------------------------
-  def init_reference_contacts(self) -> None:
+  def init_reference_contacts(self, batch_frames: int = 1 << 18) -> None:
+    """Per-clip calibrated reference foot contact. Forward kinematics runs on
+    batches of whole clips (row-wise, so equal to one clip at a time); the
+    calibration itself stays per clip."""
     self.ref_contact = None
-    if self.cfg.contact_weight:
-      contacts = []
-      for c, length in enumerate(self.lib.lengths.tolist()):
-        frame = torch.arange(length, device=self.device)
-        clip = torch.full_like(frame, c)
-        contacts.append(R.calibrated_reference_contact(self.kin(self.lib.state(clip, frame))))
-      self.ref_contact = torch.cat(contacts)
+    if not self.cfg.contact_weight:
+      return
+    lengths = self.lib.lengths.tolist()
+    contacts, start = [], 0
+    with torch.no_grad():
+      while start < len(lengths):
+        stop, total = start, 0
+        while stop < len(lengths) and (stop == start or total + lengths[stop] <= batch_frames):
+          total += lengths[stop]
+          stop += 1
+        clip = torch.repeat_interleave(
+          torch.arange(start, stop, device=self.device), self.lib.lengths[start:stop]
+        )
+        frame = torch.arange(total, device=self.device) - (
+          self.lib.offsets[clip] - self.lib.offsets[start]
+        )
+        b = self.kin(self.lib.state(clip, frame))
+        at = 0
+        for length in lengths[start:stop]:
+          s = slice(at, at + length)
+          one = K.BodyStates(b.pos[s], b.quat[s], b.lin_vel[s], b.ang_vel[s])
+          contacts.append(R.calibrated_reference_contact(one))
+          at += length
+        start = stop
+    self.ref_contact = torch.cat(contacts)
 
   def init_optimizers(self) -> None:
     """Muon/Adam optimizers with PartyMimic's decoupled Muon weight decay."""
@@ -1050,12 +1074,17 @@ class Stage1Trainer:
         if self.iteration < cfg.probe_start or self.iteration % cfg.probe_every:
           return
         self.probe_policy.load_state_dict(self.ema.state_dict())
-        clips, tiles = self.probe_tiles.unbind(-1)
+        chosen = self.probe_tiles
+        if len(chosen) > self.probe_worlds:
+          pick = torch.randperm(len(chosen), device=self.device, generator=self.probe_rng)
+          chosen = chosen[pick[: self.probe_worlds]]
+        clips, tiles = chosen.unbind(-1)
         lead = int(torch.randint(200, 451, (1,), device=self.device, generator=self.probe_rng))
         start = (tiles - lead).clamp_min(0)
         env.reset(assignment=(clips, start))
         stop = torch.minimum(tiles + 300, self.lib.lengths[clips] - 1)
         self.probe_state = dict(
+          clips=clips,
           active=torch.ones_like(clips, dtype=torch.bool),
           failed=torch.zeros_like(clips, dtype=torch.bool),
           frames=torch.full_like(clips, -1),
@@ -1072,12 +1101,12 @@ class Stage1Trainer:
         p["failed"] |= hit
         p["active"] &= ~hit & (env.cmd.frame < p["stop"])
         if not bool(p["active"].any()):
-          self.sampler.record_probes(self.probe_tiles[:, 0], p["frames"], p["failed"])
+          self.sampler.record_probes(p["clips"], p["frames"], p["failed"])
           self._record(
             **{
               "probe/failure_fraction": p["failed"].float().mean(),
               "probe/snapshot_lag_updates": self.iteration - p["began"],
-              "probe/worlds": len(self.probe_tiles),
+              "probe/worlds": self.probe_worlds,
             }
           )
           self.probe_state = None

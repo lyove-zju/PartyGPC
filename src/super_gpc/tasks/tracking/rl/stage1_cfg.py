@@ -90,6 +90,9 @@ class Stage1Cfg:
   probe_share: float = 0.15
   probe_start: int = 1000
   probe_every: int = 125
+  # Probe worlds, one per 300-frame tile; a larger corpus sweeps a random subset of
+  # this many tiles each time (a 57 h corpus has about 40,000 tiles).
+  probe_max_worlds: int = 4096
   # --- PartyMimic recipe ---
   muon_weight_decay: float = 0.1  # decoupled, Muon partitions only (CQ: 0)
   actor_muon_io: bool = True  # Muon also on the encoder/decoder first and last Linear (CQ: False)
