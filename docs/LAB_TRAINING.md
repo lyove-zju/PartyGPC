@@ -1,6 +1,6 @@
 # 在实验室显卡上做正式训练（29 自由度 G1，Stage 1 → Stage 2）
 
-日期：2026-11-28，2026-11-30 改为合并数据。代码：PartyGPC `main`（`e60d4d8` 及以后）。本地 5060 上的冒烟验证见 `docs/HANDOFF_29dof.md` 第 2 节。
+日期：2026-11-28，2026-11-30 改为合并数据，2026-12-02 加上摇杆。代码：PartyGPC `main`（`e60d4d8` 及以后；摇杆需要 `30d8784` 及以后）。本地 5060 上的冒烟验证见 `docs/HANDOFF_29dof.md` 第 2 节。
 
 本地 8 GB 显卡只够 512 env。spec 规定 Stage 1 用 4096 env、Stage 2 用 1024 env；按每步存的字段粗算，4096 env 光 replay 就约 6 GB。正式训练放在实验室的 RTX 5090D（32 GB）和 RTX 4090（48 GB）上。
 
@@ -251,6 +251,28 @@ CUDA_VISIBLE_DEVICES=<4090 的编号> gpc-train-stage2 \
   - `quality/push_9.8mps/upright/full/recovered_rate`
   - `gen_val/*`
   - `heldout_val/token_cross_entropy`、`heldout_val/token_accuracy`
+
+## 6.1 摇杆 CoLA（Stage 2 跑完以后）
+
+先验用 `s2u_main` 推荐的 `policy_0004000.pt`（交接文档 2.2.6 节）。代码需要 `30d8784` 或更新。
+
+```bash
+tmux new -s joy
+cd /data/<user>/super-gpc/code && source .venv/bin/activate && export UV_NO_SYNC=1
+CUDA_VISIBLE_DEVICES=<空闲卡> gpc-train-joystick \
+  --prior ../runs/s2u_main/checkpoints/policy_0004000.pt \
+  --run-dir ../runs/joy_main --iterations 7630 2>&1 | tee -a ../runs/joy_main.log
+```
+
+- 7630 个 iteration × 4096 env × 16 步 ≈ 5 亿步，等于 G1 gpc 的预算上限。其他设置都用 spec 默认值：seed 1729，每 100 个 iteration 做一次 eval，并导出和发布一个 checkpoint；每 500 个 iteration 保留一个 `policy_*.pt`。
+- 磁盘：每 100 个 iteration 约 0.6 GB（导出和发布的 ONNX），跑完一共约 50 GB。
+- 中断后用同一条命令接着跑，会从 `resume.pt` 继续。提前结束：`touch ../runs/joy_main/STOP`。
+- 要看的指标：
+  - `eval/success_rate`、`eval/task/velocity_error_mps`、`eval/task/facing_error_rad`、`eval/survival_rate`；
+  - 停下时的 `eval/idle/pelvis_speed_mps`；
+  - 闭环检查 `export/closed_loop_seg*_forward_mps` 和 `_left_mps`：第 1 段是前进 0.8 m/s，第 2 段是右移 0.6 m/s；
+  - `policy/kl_base_sum`，以及 `actor/early_stopped` 是否频繁出现。
+- 本机 512 env 跑 1000 个 iteration 时，策略学会了往前走、转向和停下，但侧移和后退还没学会（交接文档 2.2.7 节）。正式规模主要看这两项。
 
 ## 7. 跑完以后
 
