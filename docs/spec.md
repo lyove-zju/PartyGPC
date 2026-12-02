@@ -9,17 +9,18 @@ actuated joints (`unitree_g1_29dof`) on MJLab. It contains four trainings:
 2. **Stage 2 prior** (`gpc-train-stage2`): an autoregressive transformer over
    the tracker's grouped FSQ codes, trained on frozen-tracker rollouts.
 3. **Joystick RLFT** (`gpc-train-joystick`): CoLA DoRA/FiLM adapters on the
-   frozen prior, with idle gaze.
+   frozen prior, standing still at stops.
 4. **Get-down RLFT** (`gpc-train-get-down`): CoLA adapters trained with an AMP
    style reward, a pelvis-height reward and floor-impact penalties, starting
    from a joystick-rollout bank.
 
-**Robot port status.** Stage 1 and Stage 2 run on the 29-DoF G1 and the
-any4hdmi G1 retargets (Motion data). The joystick RLFT and get-down still
-describe, and in their code assume, the earlier 27-actuator Dollhouse G1
-(`g1_body25_head2`: 25 body joints plus head pan and tilt): head-gaze
-commands, neck targets, head-height features and wrist-hand links. They do
-not run until ported.
+**Robot port status.** Stage 1, Stage 2 and the joystick RLFT run on the
+29-DoF G1 and the any4hdmi G1 retargets (Motion data). The G1-29 has no neck
+joints or head body, so the joystick task dropped the earlier Dollhouse idle
+gaze (Standing at stops). Get-down still describes, and in its code assumes,
+the earlier 27-actuator Dollhouse G1 (`g1_body25_head2`: 25 body joints plus
+head pan and tilt): head-height features and wrist-hand links. It does not
+run until ported.
 
 This document describes what the code does with its current defaults. The
 configuration dataclasses are the authoritative values:
@@ -589,9 +590,9 @@ ONNX.
 | --- | --- | --- |
 | Width / feed-forward | 1024 / 4096 (the only accepted width) | Spec, GPC Table 10 |
 | Layers / heads | 3 / 8 | Choice |
-| Context | One current 87-scalar sensor frame; no past-step tokens | Spec |
+| Context | One current 93-scalar sensor frame; no past-step tokens | Spec |
 | Observation normalization | Running mean/variance, statistics EMA 0.999, clamp ±5, eps 1e-5, float64 buffers; updated per training minibatch only | GPC-code |
-| Observation encoder | Linear(87, 1024) → GELU → Linear(1024, 1024) | GPC-code |
+| Observation encoder | Linear(93, 1024) → GELU → Linear(1024, 1024) | GPC-code |
 | Token embedding | Biased linear over one-hot tokens (column lookup) | GPC-code |
 | Sequence | `[context, token0, token1, token2]` + learned positions; position k predicts token k | GPC-code |
 | Transformer | Post-LayerNorm causal encoder, GELU, dropout 0.1 in training | GPC-code |
@@ -693,20 +694,20 @@ prior. Values are G1 gpc single-GPU settings unless marked.
 - Tokens are drawn from the full-support temperature-1 categorical, not the
   Stage 2 nucleus, so PPO ratios are exact. Draws invert the vocabulary-order
   CDF with an explicit uniform.
-- The adapter input is the 7-D local command (below). The prior input is the
-  newest noisy 87-scalar frame, as in Stage 2.
+- The adapter input is the 4-D local command (below). The prior input is the
+  newest noisy 93-scalar frame, as in Stage 2.
 - Critic: four 1024-wide ReLU layers on the prior-normalized clean frame, the
-  command and 7 privileged features (local planar and vertical base velocity,
-  pelvis height, fallen-step fraction, command and gaze clocks).
+  command and 6 privileged features (local planar and vertical base velocity,
+  pelvis height, fallen-step fraction, command clock).
 
 ### Task
 
 | Component | Value | Source |
 | --- | --- | --- |
 | Reset | Default standing pose at 0.76 m, uniform yaw, ±0.02 rad joint noise, Stage 1 randomization | G1 gpc |
-| Command | Velocity (x forward, y left) in the commanded facing frame plus facing; expressed in robot-yaw axes | G1 gpc |
+| Command | 4-D: velocity (x forward, y left) in the commanded facing frame plus facing (cos, sin); expressed in robot-yaw axes | G1 gpc |
 | Command sampling | Speed U[0.2, 1.5] m/s, uniform direction; facing changes with probability 0.5 to a uniform angle and anchors at the current yaw; moving commands last 100–250 steps | G1 gpc |
-| Stop probability | 0.3 (G1 gpc 0.1) | Decision (idle gaze) |
+| Stop probability | 0.3 (G1 gpc 0.1); a zero-speed command lasts 150–500 steps (3–10 s) | Decision (standing at stops) |
 | Episodes | 1000 steps (20 s), bootstrapped timeout | G1 gpc |
 | Termination | 150 consecutive fallen steps (pelvis below 0.45 m or uprightness below 0.6), a joint 1 rad beyond its range, or divergence | G1 gpc |
 | KL | Rollout reward minus 0.1 × the prefix-summed KL(adapted ‖ base) at sampled prefixes; PPO adds its direct derivative | G1 gpc |
@@ -721,44 +722,28 @@ Reward per step, summed without dt scaling:
 | Action rate | −0.1 | ‖physical joint-target change‖ (rad) |
 | Joint limits | −10 | Σ soft-limit violation |
 | Contact | −0.1 | count of non-foot bodies above 1 N net contact |
-| Gaze, still, foot slip, arm pose | see Idle gaze | Decision |
+| Still, foot slip, arm pose | see Standing at stops | Decision |
 
 Evaluation every 100 iterations: 128 envs for 400 steps from seeded resets in
 a separate environment, G1 gpc success thresholds (alive, not fallen, speed
 error < 0.3 m/s, velocity error < 0.4 m/s, facing error < 0.35 rad), plus
-idle metrics such as `idle/offcenter_look_error_rad` (world gaze error on
-look targets more than 0.3 rad off centre). The frozen prior is evaluated
+idle metrics such as `idle/pelvis_speed_mps` and `idle/ankle_speed_mps` (averaged
+over zero-speed command steps). The frozen prior is evaluated
 with the same seeds at iteration 0.
 
-### Idle gaze
+### Standing at stops
 
-Decision: at zero commanded speed the robot stands still and looks around.
-Idle gaze is always on.
-
-- **Command.** The local command is 7-D: velocity (2) and facing (cos, sin),
-  plus the gaze direction's horizontal (cos, sin) in robot-yaw axes and its
-  pitch (rad, positive up). The gaze is a yaw offset from the commanded facing
-  and a pitch.
-- **Sampling.** A zero-speed command lasts 150–500 steps (3–10 s). Every new
-  command looks straight ahead. While stopped, a new look target is drawn
-  every 75–200 steps: centred with probability 0.25, else yaw U[−1.0, 1.0] rad
-  and pitch U[−0.3, 0.2] rad. Moving commands look straight ahead.
-- **Slew.** The gaze command moves toward each new target at 1.5 rad/s, in
-  training and in the controller.
-- **Neck.** The frozen decoder cannot turn the neck from a standing state
-  (measured: its head-pan target stays near zero for any codes, although the
-  corpus has neck motion). The two neck joints therefore follow the gaze
-  command analytically: pan and tilt that point the head link's x axis along
-  the commanded direction, solved through the pelvis orientation and the
-  waist yaw, roll and pitch joints, clamped to pan ±1.5 rad and tilt ±0.6 rad.
-  These targets replace the decoder's neck outputs in training and in the
-  exported model. The CoLA observes the neck at the pose its own previous
-  neck action commanded, at rest, so prior and decoder never see neck poses
-  outside their corpus.
+Decision: at zero commanded speed the robot stops and stands still. The
+earlier Dollhouse G1 also looked around while stopped (idle gaze: a 7-D
+command with gaze direction and pitch, and analytic neck targets). The
+29-DoF G1 has no neck joints or head body, and turning the head would mean
+overriding the waist joints the frozen decoder balances with, so the gaze
+command, its look-target sampling and slew, the neck targets and the gaze
+reward were removed (2026-12-02). Stops keep the longer, more frequent
+zero-speed commands and these terms:
 
 | Term | Weight | Form | When |
 | --- | --- | --- | --- |
-| Gaze | 1.0 | exp((cos(gaze error) − 1) / 0.25), head x axis vs. world target | Every step |
 | Still | 1.0 | exp(−(pelvis speed / 0.1)²) | Stopped and facing within 0.35 rad |
 | Foot slip | −1.0 | per m/s of summed planar ankle-roll link speed | Same |
 | Arm pose | −0.05 | per rad² of summed shoulder, elbow and wrist offsets from the default pose | Every step |
@@ -941,7 +926,7 @@ in nominal physics, clean sensing and no calibration bias.
 | --- | --- | --- |
 | Stage 1 | `tracker`: torso FK, aligned window, encoder, FSQ, decoder, action-to-target map | Motion switcher over named reference clips (`example_clips`, default chosen per category); live total and high-passed target rates |
 | Stage 2 | `prior`: one step of nucleus sampling and the frozen decoder in one graph | Start-pose switcher and sampler-seed switcher (8 seeds) |
-| Joystick | `policy`: adapted prior, analytic neck targets and frozen decoder | Movement joystick (≤ 1.5 m/s), facing scalar, look stick and auto-look toggle |
+| Joystick | `policy`: adapted prior and frozen decoder | Movement joystick (≤ 1.5 m/s) and facing scalar |
 | Get-down | `policy`: in-graph task frames, adapted prior and frozen decoder | Start switcher over named bank states, push switcher (the evaluation's conditions), controller switcher (get down / approximate damping) |
 
 Controllers read native MuJoCo state, keep the past observations and the

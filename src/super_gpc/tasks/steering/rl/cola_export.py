@@ -2,15 +2,11 @@
 
 One exported ``policy`` model is a single 50 Hz step: the clean sensor frame
 (training ``actor_observation`` of the robot state and the executed previous
-action, no calibration bias) and the 7-D local command -> four full-support
+action, no calibration bias) and the 4-D local command -> four full-support
 categorical tokens from the command-adapted prior (uniforms supplied by the
 controller) -> 16 FSQ codes -> the frozen decoder over the ten-frame history
--> joint targets. The CoLA sees the neck at the pose its own neck action
-commanded; the executed neck targets point the head along the commanded gaze
-(``mdp.neck_targets``). Inputs and outputs extend the Stage 2 prior export
-with the ``command`` input. Bundles are built for idle-gaze policies; without a
-gaze config (``cfg`` None) the graph leaves the neck to
-the decoder.
+-> joint targets. Inputs and outputs extend the Stage 2 prior export with the
+``command`` input.
 """
 
 from __future__ import annotations
@@ -28,9 +24,9 @@ from torch import nn
 from super_gpc.asset_zoo.robots.unitree_g1_29 import g1_29_constants as G1
 from super_gpc.rl import prior as P
 from super_gpc.rl.cola import ColaPolicy
-from super_gpc.tasks.steering import mdp as M
 from super_gpc.tasks.steering.rl.cola_cfg import ColaCfg
 from super_gpc.tasks.tracking.mdp import observations as O
+from super_gpc.tasks.tracking.mdp.kinematics import JOINT_POS, STATE_DIM
 from super_gpc.tasks.tracking.rl import export as E
 from super_gpc.tasks.tracking.rl import stage2_export as X
 from super_gpc.tasks.tracking.tracking_env_cfg import DECIMATION
@@ -46,10 +42,9 @@ INPUTS, OUTPUTS = interface()
 
 
 class ColaPolicyGraph(nn.Module):
-  def __init__(self, policy: ColaPolicy, cfg: ColaCfg):
+  def __init__(self, policy: ColaPolicy):
     super().__init__()
     self.policy = copy.deepcopy(policy).cpu().eval()
-    self.neck_max = (cfg.neck_pan_max, cfg.neck_tilt_max)
     names = G1.ACTION_JOINT_NAMES
     self.register_buffer("default_q", torch.tensor([G1.DEFAULT_JOINT_POS[n] for n in names]))
     self.register_buffer("scale", torch.tensor([G1.ACTION_SCALE[n] for n in names]))
@@ -57,17 +52,14 @@ class ColaPolicyGraph(nn.Module):
   def forward(self, robot_state, past_obs, prev_action, reset, uniform, command):
     keep = 1.0 - reset
     prev = prev_action * keep
-    seen = M.mask_neck(robot_state, prev, self.default_q, self.scale)
     bias = torch.zeros_like(prev_action)
-    obs = O.actor_observation(seen, prev, bias, self.default_q)
+    obs = O.actor_observation(robot_state, prev, bias, self.default_q)
     tokens, _ = self.policy.sample(obs, command, uniform)
     codes = P.tokens_to_codes(tokens)
     past = keep * past_obs + reset * obs.repeat(1, O.HISTORY - 1)
     history = torch.cat((past, obs), -1)
     action = self.policy.decode(tokens, history)
     target = self.default_q + self.scale * action
-    neck = M.neck_targets(robot_state, command, *self.neck_max)  # analytic neck
-    target = torch.cat((target[:, : M.NECK.start], neck), -1)
     return target, action, history, codes, tokens.float()
 
 
@@ -91,7 +83,6 @@ def build_bundle(
   metadata: dict,
   speed_max: float,
   embodiment_from: Path | None = None,
-  gaze: dict | None = None,
 ) -> dict:
   if out.exists():
     shutil.rmtree(out)
@@ -112,7 +103,6 @@ def build_bundle(
     HISTORY=O.HISTORY,
     NUM_TOKENS=P.NUM_TOKENS,
     SPEED_MAX=speed_max,
-    GAZE=gaze or gaze_constants(ColaCfg()),
   )
   template = (Path(__file__).parent / "miniverse_cola_policy.py").read_text()
   source = "\n".join(f"{k} = {v!r}" for k, v in constants.items()) + "\n\n" + template
@@ -123,8 +113,8 @@ def build_bundle(
     name="GPC joystick steering (CoLA)",
     description=(
       "Command-adapted generative prior: the left stick sets walking velocity in the "
-      "commanded facing frame, the right stick or slider sets facing. Standing still, "
-      "the robot looks around by itself (auto look) or where the look stick points."
+      "commanded facing frame, the right stick or slider sets facing. A centred stick "
+      "stops the robot."
     ),
     primarySimulator="mujoco",
     embodiment=dict(kind="mjcf", path="embodiment/robot.xml"),
@@ -153,35 +143,11 @@ def build_bundle(
         sliceLength=1,
         update="continuous",
       ),
-      dict(
-        id="look",
-        kind="joystick2d",
-        label="Look (standing)",
-        default=[0, 0],
-        range=[-1, 1],
-        step=0.05,
-        frame="base",
-        sliceLength=2,
-        update="continuous",
-      ),
-      dict(
-        id="auto_look",
-        kind="scalar",
-        label="Auto look",
-        default=[1],
-        range=[0, 1],
-        step=1,
-        frame="base",
-        sliceLength=1,
-        update="continuous",
-      ),
     ],
     ui=dict(
       components=[
         dict(id="movement-control", renderer="builtin/joystick2d", commandId="movement"),
         dict(id="facing-control", renderer="builtin/scalar", commandId="facing"),
-        dict(id="look-control", renderer="builtin/joystick2d", commandId="look"),
-        dict(id="auto-look-control", renderer="builtin/scalar", commandId="auto_look"),
         dict(
           id="movement-gamepad",
           renderer="builtin/gamepad",
@@ -221,26 +187,15 @@ def build_bundle(
 
 def parity_samples(seed: int, count: int = 32) -> list[tuple]:
   gen = torch.Generator().manual_seed(seed)
-  base = torch.zeros(1, 67)
+  base = torch.zeros(1, STATE_DIM)
   base[0, 2], base[0, 3] = 0.76, 1.0
-  base[0, 13:40] = torch.tensor([G1.DEFAULT_JOINT_POS[n] for n in G1.ACTION_JOINT_NAMES])
+  base[0, JOINT_POS] = torch.tensor([G1.DEFAULT_JOINT_POS[n] for n in G1.ACTION_JOINT_NAMES])
   out = []
   for i in range(count):
-    s = base + 0.05 * torch.randn(1, 67, generator=gen)
+    s = base + 0.05 * torch.randn(1, STATE_DIM, generator=gen)
     angle = torch.rand(1, generator=gen) * 6.2832
     v = 1.5 * torch.rand(1, 2, generator=gen) * float(i % 4 != 0)
-    gaze = angle + torch.rand(1, generator=gen) - 0.5
-    cmd = torch.cat(
-      (
-        v,
-        angle.cos()[:, None],
-        angle.sin()[:, None],
-        gaze.cos()[:, None],
-        gaze.sin()[:, None],
-        0.5 * torch.rand(1, 1, generator=gen) - 0.3,
-      ),
-      -1,
-    )
+    cmd = torch.cat((v, angle.cos()[:, None], angle.sin()[:, None]), -1)
     out.append(
       (
         s,
@@ -290,21 +245,7 @@ def latency(onnx_path: Path, repeats: int = 50) -> dict[str, float]:
   return {"export/onnx_step_latency_ms": 1000 * (time.perf_counter() - t0) / repeats}
 
 
-def gaze_constants(cfg: ColaCfg) -> dict:
-  """The training look-target distribution, for the controller's auto look."""
-  return dict(
-    yaw_max=cfg.gaze_yaw_max,
-    pitch_min=cfg.gaze_pitch_min,
-    pitch_max=cfg.gaze_pitch_max,
-    center_probability=cfg.gaze_center_probability,
-    min_steps=cfg.gaze_min_steps,
-    rate=cfg.gaze_rate,
-    max_steps=cfg.gaze_max_steps,
-    near_zero_speed=cfg.near_zero_speed,
-  )
-
-
-SCRIPT = (  # (seconds, movement [right, forward], facing rad); stops auto-look
+SCRIPT = (  # (seconds, movement [right, forward], facing rad)
   (6.0, (0.0, 0.0), 0.0),
   (3.0, (0.0, 0.8), 0.0),
   (3.0, (0.6, 0.0), 0.0),
@@ -321,7 +262,7 @@ def closed_loop_check(
   on_step=None,
 ) -> dict:
   """Run the bundle's own policy.py and ONNX model in native MuJoCo through a
-  scripted joystick sequence (auto look on), recomputing tokens and actions
+  scripted joystick sequence, recomputing tokens and actions
   with the training-code path at every step from the same state, history,
   command and uniforms. ``on_step(model, data, controller, metrics)`` is
   called after every policy step (rendering)."""
@@ -347,7 +288,6 @@ def closed_loop_check(
   view = E._Slices(model)
   policy = copy.deepcopy(policy).cpu().eval()
   default_q = X._default_q()
-  scale = torch.tensor([G1.ACTION_SCALE[n] for n in G1.ACTION_JOINT_NAMES])
   ctrl = scope["Policy"]()
   ctrl.initialize(type("Ctx", (), dict(models={"policy": Model()}))())
   init = ctrl.initial_state()
@@ -362,13 +302,12 @@ def closed_loop_check(
   mismatch, max_diff, fell_at, i = 0, 0.0, -1, 0
   segments = []
   for seconds, stick, facing in script:
-    commands = {"movement": list(stick), "facing": [facing], "look": [0.0, 0.0], "auto_look": [1.0]}
-    vel, look = [], []
+    commands = {"movement": list(stick), "facing": [facing]}
+    vel = []
     for _ in range(round(seconds * 50)):
       result = ctrl.step(E._Step(data, view, commands, i))
       s = torch.from_numpy(ctrl.robot_state(E._Step(data, view, {}, i).sim_data))
-      s = M.mask_neck(s, prev, default_q, scale)
-      obs = O.actor_observation(s, prev, torch.zeros(1, 27), default_q)
+      obs = O.actor_observation(s, prev, torch.zeros(1, O.ACTION_DIM), default_q)
       hist = (
         obs.repeat(1, O.HISTORY) if hist is None else torch.cat((hist[:, O.OBS_DIM :], obs), -1)
       )
@@ -385,7 +324,6 @@ def closed_loop_check(
         mujoco.mj_step(model, data)
       i += 1
       vel.append([result.metrics["velocity_forward_mps"], result.metrics["velocity_left_mps"]])
-      look.append(result.metrics["look_yaw_rad"])
       if on_step is not None:
         on_step(model, data, ctrl, result.metrics)
       if data.qpos[2] < fall_height and fell_at < 0:
@@ -396,7 +334,6 @@ def closed_loop_check(
         movement=list(stick),
         facing=facing,
         mean_body_velocity_second_half=v.tolist(),
-        look_yaw_range_rad=float(np.ptp(look)),
       )
     )
   return dict(

@@ -1,4 +1,4 @@
-"""Reference-free joystick steering environment for the Dollhouse G1.
+"""Reference-free joystick steering environment for the Unitree G1 (29 DoF).
 
 Same scene, robot, actuation, physical randomization, solver and 50 Hz
 control as the tracking task, without a motion command. Resets place the
@@ -24,7 +24,7 @@ CONTACT_SENSOR = "nonfoot_contact"
 FOOT_BODIES = ("left_ankle_roll_link", "right_ankle_roll_link")
 
 
-def dollhouse_g1_steering_env_cfg(
+def g1_steering_env_cfg(
   num_envs: int, episode_s: float, joint_noise: float, nominal_physics: bool = False
 ) -> ManagerBasedRlEnvCfg:
   cfg = g1_tracking_env_cfg(num_envs, play=nominal_physics, reset_perturbation=False)

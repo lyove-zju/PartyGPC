@@ -54,7 +54,7 @@ def export_checkpoint(run_dir: str, bundle_id: str, state: dict, native: str, sh
   """Export, parity-check and closed-loop-check one saved policy state."""
   cfg = ColaCfg.from_dict(state["cfg"])
   policy = _policy_from_state(state)
-  graph = X.ColaPolicyGraph(policy, cfg)
+  graph = X.ColaPolicyGraph(policy)
   it = state["iteration"]
   out = Path(run_dir) / "exports" / f"iter_{it:07d}"
   info = X.build_bundle(
@@ -65,7 +65,6 @@ def export_checkpoint(run_dir: str, bundle_id: str, state: dict, native: str, sh
     {"iteration": it},
     cfg.speed_max,
     embodiment_from=Path(run_dir) / "bundle" / "source" / "embodiment",
-    gaze=X.gaze_constants(cfg),
   )
   onnx = Path(info["onnx"])
   record = {
@@ -99,8 +98,6 @@ def export_metrics(record: dict) -> dict:
   for i, seg in enumerate(loop["segments"]):
     out[f"export/closed_loop_seg{i}_forward_mps"] = seg["mean_body_velocity_second_half"][0]
     out[f"export/closed_loop_seg{i}_left_mps"] = seg["mean_body_velocity_second_half"][1]
-    if "look_yaw_range_rad" in seg:
-      out[f"export/closed_loop_seg{i}_look_yaw_range_rad"] = seg["look_yaw_range_rad"]
   return out
 
 
@@ -119,9 +116,6 @@ class ColaRun:
     "survival_rate",
     "task/velocity_error_mps",
     "task/facing_error_rad",
-    "idle/gaze_error_rad",
-    "idle/head_yaw_from_pelvis_rad",
-    "idle/offcenter_look_error_rad",
     "idle/arm_offset_rad",
     "idle/pelvis_speed_mps",
     "idle/ankle_speed_mps",
@@ -134,7 +128,7 @@ class ColaRun:
     "reward/task",
     "task/velocity_error_mps",
     "task/facing_error_rad",
-    "idle/gaze_error_rad",
+    "idle/pelvis_speed_mps",
     "episodes/length_s",
     "policy/kl_base_sum",
     "actor/updates",
@@ -145,11 +139,8 @@ class ColaRun:
     return ColaTrainer(self.cfg, self.prior_path, self.device)
 
   def source_bundle(self, out: Path, bundle_id: str, provenance: dict, metadata: dict) -> dict:
-    graph = X.ColaPolicyGraph(self.trainer.policy, self.cfg)
-    gaze = X.gaze_constants(self.cfg)
-    return X.build_bundle(
-      out, graph, bundle_id, provenance, metadata, self.cfg.speed_max, gaze=gaze
-    )
+    graph = X.ColaPolicyGraph(self.trainer.policy)
+    return X.build_bundle(out, graph, bundle_id, provenance, metadata, self.cfg.speed_max)
 
   def export_metrics(self, record: dict) -> dict:
     return export_metrics(record)
