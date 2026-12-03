@@ -78,7 +78,7 @@ super-gpc 原来的 Stage 1 已经是 BlinkMimic 水平（"CQ 配方"：Muon、E
 如果新配方更差，依次试：`reward_std_scale` 0.35 → 0.6（FSQ 下可能太尖）；actor LR 衰减触发仍用未锐化的诊断回报，比 PartyMimic 触发更早；调 `sil_weight`。
 Stage 1 换了之后，Stage 2 必须用新 teacher 重训。
 
-## 2. 29 自由度 G1：Stage 1、Stage 2 和摇杆已完成，get-down 未开始
+## 2. 29 自由度 G1：Stage 1、Stage 2、摇杆已完成，get-down 已移植待正式验证
 
 计划见 `docs/PLAN_29dof_stage1.md`。所有决策都写进了 `docs/spec.md`（"Robot port status"、"Motion data"、"Robot and actuation"、观测与维度、跟踪刚体）。
 
@@ -370,12 +370,41 @@ Stage 1 换了之后，Stage 2 必须用新 teacher 重训。
 - 结论：正式规模下，摇杆策略能前进、后退、左右侧移、转向和停下站稳。前进几乎完全跟上指令；后退和 1.5 m/s 的侧移只能达到指令的 55–75%。本机 1000 个 iteration 时还不会的侧移，正式规模下学会了。
 - 局限：只跑了一个 seed；没有和"不用先验、直接 PPO"或"G1 gpc 原版停下设置"做对照；也没有测抗推。
 
+### 2.2.9 get-down 移植到 29 自由度（2026-12-03，本机 RTX 5060 8 GB）
+
+- 计划见 `docs/PLAN_29dof_get_down.md`，改动写进了 spec 的 Get-down 一节：
+  - 去掉头部特征（critic 特征 9 → 8，AMP 关键刚体去掉头），头部碰撞体在 `torso_link` 上，头着地算进躯干冲击。
+  - 手腕接触刚体改为 `*_wrist_pitch_link` 和 `*_wrist_yaw_link`（有碰撞体的两节）。AMP 帧 86 维，转移 172 维。
+  - AMP 参考：bones-floor 不在我们的数据里，改用合并数据中 10 个"站立 → 躺到背上"的窗口（扫出 22 段，取下降最慢的 13 段，看缩略图后去掉 3 段躺下后抬腿或蜷着的）。`pelvis_low` 改为参考躺背时骨盆高度中位数 0.06 m。
+  - 冲击阈值 327 N 正好等于 G1-29 体重，`pelvis_stand` 0.78 m 与摇杆策略站立实测 0.785 m 一致，都没改。
+- 起点库：`gpc-collect-joystick-starts`，摇杆 `joy_main` step-7500（sha256 `3781474a…`），1024 env，1500 步，59,387 个状态，15,313 次推力，0 次摔倒，用时 2 分钟。
+- 冒烟训练 `~/gpc-runs/gd_smoke`：先验 `s2u_main` step-4000，512 env，seed 1729，400 个 iteration，再从 `resume.pt` 续训到 420（`[resume] iteration 400`，正常）。6 次 eval 都有 `training_state_preserved=1`；step-100 导出 parity 最大差 1.8e-6，闭环 token 不一致 0 步。
+
+| eval | 冻结先验 | 近似阻尼（直接倒） | it 200 | it 300 | it 400 |
+|---|---|---|---|---|---|
+| 最后躺在背上 | 0% | 33% | 95% | 96% | 0% |
+| 最后骨盆高度 | 0.76 m | 0.12 | 0.089 | 0.082 | 0.77 |
+| 峰值下降速度 | 0.38 m/s | 2.23 | 0.92 | 0.80 | 0.35 |
+| 躯干冲击峰值 | 0 | 1.83 kN | 0.22 | 0.11 | 0 |
+
+- 问题：第 300 个 iteration 学会了平稳躺下，之后在第 310–365 个 iteration 慢慢退回站立。三个诊断（各 400 个 iteration，同样设置）：
+
+| 训练时躺背比例 | it 300 | it 340 | it 400 | it 400 eval |
+|---|---|---|---|---|
+| 默认 | 57% | 5% | 0% | 0% |
+| A：冲击权重不爬升 | 61% | 55% | 56% | 99% |
+| B：参考去掉开头 1 s 站立 | 62% | 42% | 2% | 2% |
+| C：默认，seed 1730 | 52% | 15% | 3% | 1% |
+
+- 结论：退化由冲击惩罚权重的爬升引起（权重到最终值的 55–70% 时发生），和 seed、参考开头的站立无关。A 虽然一直能躺下，但按最终权重打分时躯干冲击很重。
+- 未定：spec 的爬升长度（500 个 iteration）是按 4096 env 定的；512 env 时每个 iteration 的数据少 8 倍，爬升相当于快了 8 倍。正式规模下会不会退化，要在实验室按 spec 设置验证。
+
 ### 2.3 后续
 
 1. A/B 已在 512 env（2.2.1）和 4096 env（2.2.4）上完成，保留 PartyMimic 配方为默认值。还没做的：用多个 seed 复核，以及检查倒地起身类片段的跟踪效果。
 2. Stage 2（AR prior）：已经换成 57 h 的合并数据重训（2.2.6），不再过拟合，多样性也稳定了。CQ teacher 的对照也跑完了，两种 teacher 的先验总体相当。还没做的：默认采样偏向站立（34% 对数据里的 11%），要不要改 top-p 还没决定；MotionDecode 留作评估集。
 3. 摇杆 CoLA：已经移植（2.2.7），正式规模也跑完了（2.2.8），推荐 step-7500。还没做的：后退和快速侧移只能跟上 55–75%；没有和"不用先验的 PPO"对照；没有测抗推。
-4. get-down：`HEAD = 2`、头部高度特征，还有 `AMP_BODIES` 和手腕接触刚体里的 `head_tilt_link`、`wrist_hand_link`，目前无法运行。
+4. get-down：已经移植并在本机跑通（2.2.9），但小规模下冲击权重爬升后会退回站立。下一步在实验室按 spec 设置跑正式规模，看会不会退化。
 5. `pyproject.toml` 里的 `dollhouse-robots` 依赖和 Dollhouse 常量模块：确定不再需要后删除，删除后要重新生成 `uv.lock`。
 
 ## 3. 环境与坑

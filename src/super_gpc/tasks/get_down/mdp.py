@@ -35,14 +35,16 @@ if TYPE_CHECKING:
   from mjlab.managers.event_manager import EventTermCfg
 
 # Bodies read by the task input, the critic and the lying gate, in this order.
-BODIES = ("pelvis", "torso_link", "head_tilt_link")
-PELVIS, TORSO, HEAD = 0, 1, 2
+# The G1-29 head is a collision geom on torso_link, so torso contact covers it.
+BODIES = ("pelvis", "torso_link")
+PELVIS, TORSO = 0, 1
 TORSO_CONTACT_BODIES = ("torso_link",)
+# The wrist links that carry collision geoms (wrist and hand).
 WRIST_CONTACT_BODIES = (
-  "left_wrist_roll_link",
-  "left_wrist_hand_link",
-  "right_wrist_roll_link",
-  "right_wrist_hand_link",
+  "left_wrist_pitch_link",
+  "left_wrist_yaw_link",
+  "right_wrist_pitch_link",
+  "right_wrist_yaw_link",
 )
 TASK_FRAME_DIM = 6
 TASK_FRAMES = 5
@@ -53,13 +55,12 @@ LABELS = ("standing", "moving", "disturbed")
 # Key bodies of the AMP frame, in this order (the torso first: on_back reads it).
 AMP_BODIES = (
   "torso_link",
-  "head_tilt_link",
-  "left_wrist_hand_link",
-  "right_wrist_hand_link",
+  "left_wrist_yaw_link",
+  "right_wrist_yaw_link",
   "left_ankle_roll_link",
   "right_ankle_roll_link",
 )
-AMP_FRAME_DIM = 1 + 6 + 3 + 3 + 2 * K.NJ + 3 * len(AMP_BODIES)  # 85
+AMP_FRAME_DIM = 1 + 6 + 3 + 3 + 2 * K.NJ + 3 * len(AMP_BODIES)  # 86
 AMP_DIM = 2 * AMP_FRAME_DIM
 
 
@@ -84,11 +85,11 @@ def task_frame(body: K.BodyStates, state: torch.Tensor) -> torch.Tensor:
 
 
 def estimated_features(body: K.BodyStates, state: torch.Tensor) -> torch.Tensor:
-  """Critic-only features a robot needs state estimation for (6): torso,
-  pelvis and head heights and pelvis linear velocity in the heading frame."""
+  """Critic-only features a robot needs state estimation for (5): torso and
+  pelvis heights and pelvis linear velocity in the heading frame."""
   heading = K.yaw_matrix_from(K.quat_to_matrix(state[..., 3:7]))
   v = (heading.transpose(-1, -2) @ state[..., 7:10, None])[..., 0]
-  heights = torch.stack([body.pos[..., k, 2] for k in (TORSO, PELVIS, HEAD)], -1)
+  heights = torch.stack([body.pos[..., k, 2] for k in (TORSO, PELVIS)], -1)
   return torch.cat((heights, v), -1)
 
 
@@ -170,11 +171,11 @@ def heading_frame(q: torch.Tensor) -> torch.Tensor:
 
 
 def amp_frame(body: K.BodyStates, state: torch.Tensor) -> torch.Tensor:
-  """One AMP frame (85) over ``AMP_BODIES``: pelvis height (1); pelvis
-  orientation in the heading frame as its forward and up axes (6); pelvis
-  linear velocity in the heading frame (3); pelvis angular velocity in the
-  pelvis frame (3); joint positions and velocities (54); key-body positions
-  relative to the pelvis in the heading frame (18)."""
+  """One AMP frame (``AMP_FRAME_DIM``) over ``AMP_BODIES``: pelvis height (1);
+  pelvis orientation in the heading frame as its forward and up axes (6);
+  pelvis linear velocity in the heading frame (3); pelvis angular velocity in
+  the pelvis frame (3); joint positions and velocities (2 NJ); key-body
+  positions relative to the pelvis in the heading frame (3 per body)."""
   q = state[..., 3:7]
   Ht = heading_frame(q).transpose(-1, -2)
   R = Ht @ K.quat_to_matrix(q)
@@ -188,7 +189,7 @@ def amp_frame(body: K.BodyStates, state: torch.Tensor) -> torch.Tensor:
       R[..., :, 2],
       v,
       state[..., 10:13],
-      state[..., 13:67],
+      state[..., K.JOINTS],
       rel.flatten(-2),
     ),
     -1,
@@ -220,7 +221,7 @@ def pelvis_height_reward(height: torch.Tensor, up: torch.Tensor, cfg) -> torch.T
 def reference_transitions(
   library: MotionLibrary, tail_s: float, kin: K.Kinematics, cfg
 ) -> tuple[torch.Tensor, list[float]]:
-  """Consecutive-frame AMP transitions (M, 170) of every library clip and
+  """Consecutive-frame AMP transitions (M, ``AMP_DIM``) of every library clip and
   each clip's end time. A clip runs from its first frame to ``tail_s``
   before the end of its first stretch lying on the back (``torso_on_back``),
   which drops the start of standing up again."""
@@ -283,7 +284,7 @@ class GetDownStarts:
   drawn joystick-rollout state turned to a uniform heading; otherwise from a
   uniform one-second bin of the motion archive with the Stage 1 root pose,
   root velocity and +-0.1 rad joint perturbations (the archive supplies
-  starts only, never a reference). ``assignment`` (N, 67), set by an
+  starts only, never a reference). ``assignment`` (N, STATE_DIM), set by an
   evaluator, writes exact states instead. The library, bank and joint map
   are attached after environment construction; the startup reset before
   that leaves the default pose.

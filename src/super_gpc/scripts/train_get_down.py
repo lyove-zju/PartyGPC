@@ -4,8 +4,9 @@ Example:
   gpc-train-get-down --prior runs/stage2-w1024/checkpoints/policy_0023000.pt \\
     --motions data/motions --starts data/joystick_starts.pt \\
     --run-dir runs/get-down --iterations 2000
-``--motions`` supplies the start states and the AMP reference clips (it must
-contain bones-floor); ``--starts`` is the joystick-rollout start bank from
+``--motions`` supplies the start states and the AMP reference windows (the
+union corpus, which holds the LAFAN1 and AMASS clips they come from);
+``--starts`` is the joystick-rollout start bank from
 gpc-collect-joystick-starts. Re-running the same command resumes
 ``<run-dir>/resume.pt`` and the same Miniverse run; the stored configuration
 is authoritative.

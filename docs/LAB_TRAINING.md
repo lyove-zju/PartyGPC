@@ -274,6 +274,32 @@ CUDA_VISIBLE_DEVICES=<空闲卡> gpc-train-joystick \
   - `policy/kl_base_sum`，以及 `actor/early_stopped` 是否频繁出现。
 - 本机 512 env 跑 1000 个 iteration 时，策略学会了往前走、转向和停下，但侧移和后退还没学会（交接文档 2.2.7 节）。正式规模主要看这两项。
 
+## 6.2 get-down（摇杆跑完以后）
+
+先验用 `s2u_main` 的 `policy_0004000.pt`，起点库用 `joy_main` 的 `policy_0007500.pt` 收集（交接文档 2.2.8 节）。代码需要 get-down 移植的提交或更新。
+
+```bash
+tmux new -s gd
+cd /data/<user>/super-gpc/code && source .venv/bin/activate && export UV_NO_SYNC=1
+mkdir -p ../data/starts
+CUDA_VISIBLE_DEVICES=<空闲卡> gpc-collect-joystick-starts \
+  --cola ../runs/joy_main/checkpoints/policy_0007500.pt \
+  --out ../data/starts/joy7500.pt 2>&1 | tail -1
+CUDA_VISIBLE_DEVICES=<同一张卡> gpc-train-get-down \
+  --prior ../runs/s2u_main/checkpoints/policy_0004000.pt \
+  --motions ../data/union-g1-29 --starts ../data/starts/joy7500.pt \
+  --run-dir ../runs/gd_main --iterations 2000 2>&1 | tee -a ../runs/gd_main.log
+```
+
+- 起点库按 spec 用 4096 env、1500 步。本机 1024 env 时用了 2 分钟，收集到约 6 万个状态，没有摔倒。
+- 2000 个 iteration 等于 spec 的步数上限（2000 × 4096 × 32）。冲击权重在第 0–500 个 iteration 爬升，其余都用 spec 默认值（seed 1729，每 100 个 iteration 做一次 eval，并导出和发布一个 checkpoint）。
+- 磁盘：每 100 个 iteration 约 0.6 GB，跑完约 12 GB。
+- 要看的指标：
+  - `eval/settled_on_back_rate`、`eval/settled_pelvis_height_m`：躺到背上的比例和最后的骨盆高度；
+  - `eval/peak_torso_force_kn`、`eval/peak_floor_force_kn`、`eval/peak_pelvis_down_speed_mps`：着地冲击；
+  - 训练时的 `task/on_back` 和 `reward_weights/body_impact`。
+- 本机 512 env 时，冲击权重爬到最终值的 55–70% 时，策略会退回站立（交接文档 2.2.9 节）。正式规模主要看这一点：`task/on_back` 在第 250–400 个 iteration 有没有掉下来。
+
 ## 7. 跑完以后
 
 - 在浏览器里打开最终的 checkpoint：Stage 1 操作切换器，Stage 2 操作起始姿态和采样种子。录一段像，存进运行目录的 `recordings/`。

@@ -11,15 +11,22 @@ from dataclasses import dataclass
 
 from super_gpc.tasks.steering.rl.cola_cfg import RlftCfg
 
-# bones-floor "spread_out_R_001" takes (stand, squat, sit, roll onto the back, lie spread
-# out) in the prepared corpus that get down smoothly: A432 (1.36 m/s peak downward pelvis
-# speed) and A431_M (tips back with the legs kicking up) are left out.
+# Windows of the union corpus that go from standing to lying on the back (bend,
+# squat or sit, roll back), each from 1 s before the descent to the end of its
+# first stretch on the back: the slowest of the corpus's stand -> on-back
+# segments (descent >= 1.4 s, peak downward pelvis speed <= 0.85 m/s), minus
+# three reviewed out (legs raised or curled up while lying).
 REFERENCE_CLIPS = (
-  "spread_out_R_001__A428_M",
-  "spread_out_R_001__A429",
-  "spread_out_R_001__A429_M",
-  "spread_out_R_001__A430",
-  "spread_out_R_001__A430_M",
+  "amass/HDM05/dg/HDM_dg_04-01_02_120_stageii__002000_003000@380:651",
+  "lafan/fallAndGetUp1_subject1@3262:3523",
+  "lafan/fallAndGetUp1_subject1@4178:4435",
+  "lafan/fallAndGetUp2_subject2@194:659",
+  "lafan/fallAndGetUp2_subject2@1722:2032",
+  "lafan/fallAndGetUp2_subject2@5438:5780",
+  "lafan/fallAndGetUp2_subject2@6435:6698",
+  "lafan/fallAndGetUp2_subject3@895:1389",
+  "lafan/fallAndGetUp2_subject3@2265:2593",
+  "lafan/walk3_subject4@9675:10502",
 )
 
 
@@ -46,7 +53,7 @@ class GetDownCfg(RlftCfg):
   impact_ramp_iterations: int = 500
   # --- Choice: pelvis height ----------------------------------------------------
   pelvis_weight: float = 0.5
-  pelvis_low: float = 0.10  # reference lying pelvis height (m)
+  pelvis_low: float = 0.06  # median pelvis height of the reference windows on the back (m)
   pelvis_stand: float = 0.78  # frozen-prior standing pelvis height (m)
   # --- Choice: AMP style reward -------------------------------------------------
   amp_weight: float = 1.0

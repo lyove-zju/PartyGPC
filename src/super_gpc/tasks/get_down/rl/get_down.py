@@ -52,7 +52,7 @@ def load_bank(path: Path) -> dict:
 
 
 def eval_starts(cfg: GetDownCfg, bank: dict) -> tuple[torch.Tensor, torch.Tensor]:
-  """Fixed evaluation starts (eval_envs, 67) and their condition indices:
+  """Fixed evaluation starts (eval_envs, STATE_DIM) and their condition indices:
   pre-fall (standing or moving) bank states at heading zero, each paired
   across every push condition."""
   conditions = push_conditions(cfg.eval_push_mps)

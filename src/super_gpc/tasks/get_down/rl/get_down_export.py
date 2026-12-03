@@ -31,6 +31,7 @@ from super_gpc.asset_zoo.robots.unitree_g1_29 import g1_29_constants as G1
 from super_gpc.rl import prior as P
 from super_gpc.rl.cola import ColaPolicy
 from super_gpc.tasks.get_down import mdp as M
+from super_gpc.tasks.tracking.mdp import kinematics as K
 from super_gpc.tasks.tracking.mdp import observations as O
 from super_gpc.tasks.tracking.rl import export as E
 from super_gpc.tasks.tracking.rl import stage2_export as X
@@ -105,10 +106,10 @@ def named_starts(bank: dict) -> tuple[list[str], list[dict]]:
         root_linear_velocity=s[7:10],
         root_angular_velocity=s[10:13],  # pelvis body frame
         joint_positions={
-          n: [float(v)] for n, v in zip(G1.ACTION_JOINT_NAMES, s[13:40], strict=True)
+          n: [float(v)] for n, v in zip(G1.ACTION_JOINT_NAMES, s[K.JOINT_POS], strict=True)
         },
         joint_velocities={
-          n: [float(v)] for n, v in zip(G1.ACTION_JOINT_NAMES, s[40:67], strict=True)
+          n: [float(v)] for n, v in zip(G1.ACTION_JOINT_NAMES, s[K.JOINT_VEL], strict=True)
         },
       )
     )
@@ -146,6 +147,7 @@ def build_bundle(
     FREE_JOINT=E.FREE_JOINT,
     OBS_DIM=O.OBS_DIM,
     ACTION_DIM=O.ACTION_DIM,
+    STATE_DIM=K.STATE_DIM,
     HISTORY=O.HISTORY,
     NUM_TOKENS=P.NUM_TOKENS,
     PAST_TASK_DIM=PAST_TASK_DIM,

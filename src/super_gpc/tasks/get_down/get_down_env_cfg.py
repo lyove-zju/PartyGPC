@@ -1,4 +1,4 @@
-"""Get-down environment for the Dollhouse G1.
+"""Get-down environment for the Unitree G1 (29 DoF).
 
 Same scene, robot, actuation, physical randomization, solver and 50 Hz
 control as the tracking task, without a motion command. The ``start`` reset
@@ -23,7 +23,7 @@ from super_gpc.tasks.tracking.tracking_env_cfg import DECIMATION
 FLOOR_SENSOR = "floor_contact"
 
 
-def dollhouse_g1_get_down_env_cfg(num_envs: int, episode_s: float) -> ManagerBasedRlEnvCfg:
+def g1_get_down_env_cfg(num_envs: int, episode_s: float) -> ManagerBasedRlEnvCfg:
   cfg = g1_tracking_env_cfg(num_envs, reset_perturbation=False)
   cfg.commands = {}
   cfg.events = {

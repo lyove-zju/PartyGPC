@@ -1,7 +1,7 @@
 """MJLab get-down collection with trainer-owned episode bookkeeping.
 
 Keeps the Stage 1 sensing contract the frozen prior and decoder were trained
-on (noisy 87-scalar frame with calibration bias, executed previous action,
+on (noisy sensor frame with calibration bias, executed previous action,
 ten-frame decoder history padded with the first frame at reset) and the
 Stage 1 physical randomization. The CoLA adapter's task input is the newest
 five clean task frames (``mdp.task_frame``), padded the same way at reset.
@@ -29,14 +29,15 @@ from super_gpc.rl.cuda_graph import CudaGraphed  # noqa: E402
 from super_gpc.tasks.get_down import mdp as M  # noqa: E402
 from super_gpc.tasks.get_down.get_down_env_cfg import (  # noqa: E402
   FLOOR_SENSOR,
-  dollhouse_g1_get_down_env_cfg,
+  g1_get_down_env_cfg,
 )
 from super_gpc.tasks.get_down.rl.get_down_cfg import GetDownCfg  # noqa: E402
 from super_gpc.tasks.tracking.mdp import observations as O  # noqa: E402
+from super_gpc.tasks.tracking.mdp.kinematics import JOINT_POS  # noqa: E402
 from super_gpc.tasks.tracking.mdp.motion_library import POLICY_HZ, MotionLibrary  # noqa: E402
 from super_gpc.tasks.tracking.rl.real_env import capture_set_const  # noqa: E402
 
-PRIVILEGED_DIM = 9  # episode clock, torso forward-z, torso up-z, estimated features (6)
+PRIVILEGED_DIM = 8  # episode clock, torso forward-z, torso up-z, estimated features (5)
 
 
 class GetDownEnv:
@@ -50,7 +51,7 @@ class GetDownEnv:
     bank: torch.Tensor,
   ):
     self.cfg, self.device, self.num_envs = cfg, device, num_envs
-    env_cfg = dollhouse_g1_get_down_env_cfg(num_envs, cfg.episode_steps / POLICY_HZ)
+    env_cfg = g1_get_down_env_cfg(num_envs, cfg.episode_steps / POLICY_HZ)
     self.env = ManagerBasedRlEnv(env_cfg, device=device)
     self.njmax = env_cfg.sim.njmax
     self.robot = self.env.scene["robot"]
@@ -181,7 +182,7 @@ class GetDownEnv:
       print(f"[sim] non-finite state in {int(diverged.sum())} env(s)", flush=True)
       s_next = torch.where(diverged[:, None], s, s_next)
     body = self.batch_kin(s_next)
-    q = s_next[:, 13:40]
+    q = s_next[:, JOINT_POS]
     per_body, total = self.floor_forces()
     rate = (action - self.prev_action) * self.scale  # target change (rad)
     impact = M.impact_weights(cfg, self.impact_progress)

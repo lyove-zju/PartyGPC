@@ -14,13 +14,12 @@ actuated joints (`unitree_g1_29dof`) on MJLab. It contains four trainings:
    style reward, a pelvis-height reward and floor-impact penalties, starting
    from a joystick-rollout bank.
 
-**Robot port status.** Stage 1, Stage 2 and the joystick RLFT run on the
-29-DoF G1 and the any4hdmi G1 retargets (Motion data). The G1-29 has no neck
-joints or head body, so the joystick task dropped the earlier Dollhouse idle
-gaze (Standing at stops). Get-down still describes, and in its code assumes,
-the earlier 27-actuator Dollhouse G1 (`g1_body25_head2`: 25 body joints plus
-head pan and tilt): head-height features and wrist-hand links. It does not
-run until ported.
+**Robot port status.** All four trainings run on the 29-DoF G1 and the
+any4hdmi G1 retargets (Motion data). The G1-29 has no neck joints or head
+body (its head is a collision geom on `torso_link`), so the joystick task
+dropped the earlier Dollhouse idle gaze (Standing at stops) and get-down
+dropped its head features; get-down's AMP reference moved from the Dollhouse
+bones-floor takes to windows of the union corpus (AMP).
 
 This document describes what the code does with its current defaults. The
 configuration dataclasses are the authoritative values:
@@ -827,8 +826,9 @@ torso frame (3) and torso angular velocity in the torso frame (3), computed
 from the pelvis IMU and joint encoders through forward kinematics. No input
 uses base position, height or linear velocity, so none needs state
 estimation. The critic additionally gets the episode clock, torso forward-z
-and up-z, torso, pelvis and head heights and the pelvis linear velocity in the
-heading frame (9 privileged features).
+and up-z, torso and pelvis heights and the pelvis linear velocity in the
+heading frame (8 privileged features; the Dollhouse G1 also had the head
+height, which on the G1-29 follows from the torso pose).
 
 ### Reward
 
@@ -838,18 +838,21 @@ Per step, without dt scaling:
 | --- | --- | --- |
 | Whole-body impact | −w Σ_bodies max(0, F − 327 N), w ramps 0.0002 → 0.007 | Choice |
 | Torso impact | −w max(0, F − 150 N), w ramps 0.0004 → 0.014 | Choice |
-| Wrist impact | −w Σ max(0, F − 100 N), w ramps 0.0004 → 0.014 | Choice |
+| Wrist impact | −w Σ max(0, F − 100 N) over the wrist-pitch and wrist-yaw links (the wrist and hand collision geoms), w ramps 0.0004 → 0.014 | Choice |
 | Action rate | −0.1 ‖physical joint-target change‖ | Choice |
 | Joint limits | −10 Σ soft-limit violation | Choice |
-| Pelvis height | 0.5 × clamp(1 − max(h − 0.10, 0) / (0.78 − 0.10), 0, 1) × clamp(chest-up, 0, 1) | Choice |
+| Pelvis height | 0.5 × clamp(1 − max(h − 0.06, 0) / (0.78 − 0.06), 0, 1) × clamp(chest-up, 0, 1) | Choice |
 | AMP style | 1.0 × max(0, 1 − 0.25 (D(s, s′) − 1)²) | AMP, Choice |
 | KL | −0.05 × KL(adapted ‖ unconditioned prior) | Choice |
 
 - F is each body's largest net floor-contact force over the four physics
-  substeps of the step. The impact weights ramp linearly over 500 iterations
+  substeps of the step. The whole-body threshold is the robot's weight
+  (33.34 kg × 9.81 = 327 N, the same for the Dollhouse and 29-DoF G1). The
+  impact weights ramp linearly over 500 iterations
   (Choice); impact terms are masked on the first step after a reset.
 - The pelvis term is linear from the frozen prior's standing pelvis height
-  (0.78 m) to the reference's lying height (0.10 m), scaled by the world-z
+  (0.78 m) to the reference's lying height (0.06 m: the median pelvis height
+  of the reference windows' 1982 frames on the back), scaled by the world-z
   component of the torso chest axis, so a squat or a face-down pose earns
   little of it.
 - Lying gate (Choice): torso below 0.2 m with |torso x · world z| > 0.8;
@@ -857,17 +860,24 @@ Per step, without dt scaling:
 
 ### AMP
 
-- Reference: five bones-floor `spread_out_R_001` takes (`A428_M`, `A429`,
-  `A429_M`, `A430`, `A430_M`) that squat, sit and roll onto the back
-  smoothly, each cropped from its first frame to 1.5 s before the end of its
-  first on-back stretch. `A432` (fast descent) and `A431_M` (legs kick up) are
-  excluded. `--motions` must contain bones-floor.
-- Frame (85): pelvis height; pelvis forward and up axes in the heading frame;
+- Reference (Decision, 2026-12-03): ten windows of the union corpus that
+  bend, squat or sit and roll onto the back: one AMASS HDM05 take, eight
+  LAFAN1 `fallAndGetUp1/2` stretches and one from LAFAN1 `walk3_subject4`
+  (names in `GetDownCfg.reference_clips`). A scan of the whole corpus found 22
+  stretches that go from standing (pelvis above 0.65 m, chest axis within
+  30° of horizontal) to the lying gate on the back within 8 s and stay there
+  at least 1.5 s; the 13 with a descent of at least 1.4 s and a peak downward
+  pelvis speed of at most 0.85 m/s were rendered and reviewed, and three were
+  dropped (legs raised or curled up while lying). Each window runs from 1 s
+  before the descent to the end of its first on-back stretch and is cropped
+  to 1.5 s before that end, giving 3058 transitions; the Dollhouse G1 used
+  five bones-floor `spread_out_R_001` takes, which the union corpus lacks.
+- Frame (86): pelvis height; pelvis forward and up axes in the heading frame;
   pelvis linear velocity in the heading frame; pelvis angular velocity in the
-  pelvis frame; joint positions and velocities; torso, head, hand and foot
-  positions relative to the pelvis in the heading frame. The heading comes
-  from the pelvis lateral axis, which stays horizontal lying on the back.
-- Discriminator on consecutive-frame transitions (170): ReLU MLP 1024 → 512 →
+  pelvis frame; joint positions and velocities; torso, hand (wrist-yaw link)
+  and foot positions relative to the pelvis in the heading frame. The heading
+  comes from the pelvis lateral axis, which stays horizontal lying on the back.
+- Discriminator on consecutive-frame transitions (172): ReLU MLP 1024 → 512 →
   1, inputs standardized by running statistics of reference and policy
   transitions and clipped to ±5. LSGAN targets +1/−1, gradient penalty 10 on
   reference samples (AMP paper value), output-layer weight penalty 0.05, AdamW
