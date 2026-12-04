@@ -299,6 +299,7 @@ CUDA_VISIBLE_DEVICES=<同一张卡> gpc-train-get-down \
   - `eval/peak_torso_force_kn`、`eval/peak_floor_force_kn`、`eval/peak_pelvis_down_speed_mps`：着地冲击；
   - 训练时的 `task/on_back` 和 `reward_weights/body_impact`。
 - 本机 512 env 时，冲击权重爬到最终值的 55–70% 时，策略会退回站立（交接文档 2.2.9 节）。正式规模主要看这一点：`task/on_back` 在第 250–400 个 iteration 有没有掉下来。
+- 已跑完（`runs/gd_main`，交接文档 2.2.10 节）：没有一次性退回站立，但后期 eval 的躺背比例在 34–100% 之间波动，最后一个 checkpoint 不能直接用。按 eval 和闭环检查挑 checkpoint（这次是 step-1900）。
 
 ## 7. 跑完以后
 
