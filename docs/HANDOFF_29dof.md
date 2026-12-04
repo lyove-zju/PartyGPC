@@ -89,7 +89,7 @@ Stage 1 换了之后，Stage 2 必须用新 teacher 重训。
   - 关节为 29 个，SDK 顺序；执行器按 BeyondMimic 规则，手腕 pitch/yaw 是 4010 电机，effort 5 N·m，action scale 0.0745。
   - 默认姿态为屈膝姿态，手腕为 0。
   - 跟踪刚体 14 个，骨盆在第 0 位、躯干在第 1 位。
-  - 16 个文件原来导入 `G1` 的地方都改成导入它。Dollhouse 常量模块还在，但已经没有文件引用。
+  - 16 个文件原来导入 `G1` 的地方都改成导入它。Dollhouse 常量模块当时保留未引用，后来已删除（见 2.3 第 5 条）。
 - **任务注册**：`config/dollhouse_g1/` 改名为 `config/unitree_g1_29/`，任务 ID 为 `Gpc-Tracking-Flat-Unitree-G1-29dof`，环境配置函数为 `g1_tracking_env_cfg`。
 - **维度推导**：所有维度都从 `kinematics.NJ`（= `G1.NUM_ACTIONS`）推导，新增切片常量 `K.JOINT_POS`、`K.JOINT_VEL`、`K.JOINTS`。实测维度：
   - obs 93，state 71，局部状态 68，context 121
@@ -446,7 +446,7 @@ Stage 1 换了之后，Stage 2 必须用新 teacher 重训。
 2. Stage 2（AR prior）：已经换成 57 h 的合并数据重训（2.2.6），不再过拟合，多样性也稳定了。CQ teacher 的对照也跑完了，两种 teacher 的先验总体相当。还没做的：默认采样偏向站立（34% 对数据里的 11%），要不要改 top-p 还没决定；MotionDecode 留作评估集。
 3. 摇杆 CoLA：已经移植（2.2.7），正式规模也跑完了（2.2.8），推荐 step-7500。还没做的：后退和快速侧移只能跟上 55–75%；没有和"不用先验的 PPO"对照；没有测抗推。
 4. get-down：已经移植（2.2.9），正式规模也跑完了（2.2.10），推荐 step-1900。还没做的：后期躺背比例波动（最后一个 checkpoint 只有 34%），原因没查；只跑了一个 seed。
-5. `pyproject.toml` 里的 `dollhouse-robots` 依赖和 Dollhouse 常量模块：确定不再需要后删除，删除后要重新生成 `uv.lock`。
+5. `pyproject.toml` 里的 `dollhouse-robots` 依赖和 Dollhouse 常量模块：已删除，`uv.lock` 已同步去掉该依赖。
 
 ## 3. 环境与坑
 

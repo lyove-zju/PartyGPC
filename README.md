@@ -13,11 +13,13 @@ tasks and learning algorithms.
 The specification is [docs/spec.md](docs/spec.md). It records sources,
 accepted decisions and engineering choices for every stage.
 
-Port status: Stage 1 and Stage 2 run on the 29-DoF G1 with the any4hdmi G1
-retargets (AMASS, 100STYLE, LAFAN1, ground motions; 57 h). The joystick CoLA
-and get-down still assume the earlier 27-actuator
-Dollhouse G1 (head gaze, neck and head-height terms) and do not run until
-ported. The plan is [docs/PLAN_29dof_stage1.md](docs/PLAN_29dof_stage1.md).
+Port status: all four trainings (Stage 1, Stage 2, joystick CoLA and
+get-down CoLA) are ported from the 27-actuator Dollhouse G1 to the 29-DoF G1
+and trained on the any4hdmi G1 retargets (AMASS, 100STYLE, LAFAN1, ground
+motions; 57 h). Each has a full-scale run on a lab GPU; the runs, results and
+open items are in [docs/HANDOFF_29dof.md](docs/HANDOFF_29dof.md) and the lab
+commands in [docs/LAB_TRAINING.md](docs/LAB_TRAINING.md). The preview's
+getting back up is not a task in this repository.
 
 ## Training stages
 
@@ -34,11 +36,12 @@ ported. The plan is [docs/PLAN_29dof_stage1.md](docs/PLAN_29dof_stage1.md).
   8 heads, nucleus sampling at top-p 0.9 and temperature 1.0.
 - **Joystick CoLA.** Task-conditioned DoRA adapters with FiLM command
   modulation on the frozen Stage 2 prior, trained with PPO from a joystick
-  command (velocity and facing) plus an idle gaze command.
+  command (planar velocity and facing).
 - **Get-down CoLA.** Adapters on the same frozen prior that lower the robot
-  onto its back from wherever it is, with an AMP style reward on floor
-  reference clips, a pelvis-height reward and floor-impact penalties. Half
-  of its resets come from a bank of joystick-policy rollout states.
+  onto its back from wherever it is, with an AMP style reward on ten
+  stand-to-on-back windows of the training corpus, a pelvis-height reward and
+  floor-impact penalties. Half of its resets come from a bank of
+  joystick-policy rollout states.
 
 ## Quick start
 
@@ -94,7 +97,7 @@ supervised service in an orb or forwarding it from a remote GPU host.
 Every saved policy checkpoint is exported to ONNX, checked for parity against
 native inference and published into the run directory as a Miniverse
 checkpoint with an interactive demonstration: a motion switcher for Stage 1,
-start-pose and sampler-seed controls for Stage 2, joystick and look controls
+start-pose and sampler-seed controls for Stage 2, movement and facing controls
 for the joystick CoLA, and a start switcher for get-down. Native resumable
 checkpoints are kept separately. `miniverse push RUN_DIR` mirrors a run to a
 private miniverse.bot run, only on request.

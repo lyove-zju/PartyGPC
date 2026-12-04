@@ -685,11 +685,6 @@ wheels = [
 ]
 
 [[package]]
-name = "dollhouse-robots"
-version = "0.1.0"
-source = { git = "https://github.com/DollhouseRobotics/robots?rev=62aebbf1bb3f8b2518aceef45ed39e8b475744cb#62aebbf1bb3f8b2518aceef45ed39e8b475744cb" }
-
-[[package]]
 name = "etils"
 version = "1.15.0"
 source = { registry = "https://pypi.org/simple" }
@@ -2907,7 +2902,6 @@ name = "super-gpc"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
-    { name = "dollhouse-robots" },
     { name = "huggingface-hub" },
     { name = "miniverse-sdk" },
     { name = "mjlab" },
@@ -2926,7 +2920,6 @@ cu130 = [
 
 [package.metadata]
 requires-dist = [
-    { name = "dollhouse-robots", git = "https://github.com/DollhouseRobotics/robots?rev=62aebbf1bb3f8b2518aceef45ed39e8b475744cb" },
     { name = "huggingface-hub", specifier = ">=0.34" },
     { name = "miniverse-sdk", specifier = "==0.9.3" },
     { name = "mjlab", git = "https://github.com/mujocolab/mjlab?rev=dcdf6ce519abfd2ea45e9503ae6fb650b75bb869" },

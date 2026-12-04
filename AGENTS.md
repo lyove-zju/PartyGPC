@@ -19,9 +19,9 @@ simulation stack, shadow its `mjlab` namespace, or edit installed dependencies.
 | Location | Responsibility |
 | --- | --- |
 | `pyproject.toml` and `uv.lock` | Package/dependency configuration, pinned MJLab version, CLI and task-plugin entry points |
-| `src/super_gpc/asset_zoo/robots/dollhouse_g1/` | Dollhouse robot configuration on the MJCF from the pinned `dollhouse-robots` package: joint/body mapping, nominal actuation and asset provenance |
+| `src/super_gpc/asset_zoo/robots/unitree_g1_29/` | Unitree G1 29-DoF robot configuration on MJLab's pinned G1 MJCF: joint/body mapping, nominal actuation and asset provenance |
 | `src/super_gpc/tasks/tracking/tracking_env_cfg.py` | Shared tracking environment construction from MJLab dataclass configs and manager terms |
-| `src/super_gpc/tasks/tracking/config/dollhouse_g1/` | Dollhouse train/play environment variants and task registration, following MJLab's `env_cfgs.py` convention |
+| `src/super_gpc/tasks/tracking/config/unitree_g1_29/` | G1 29-DoF train/play environment variants and task registration, following MJLab's `env_cfgs.py` convention |
 | `src/super_gpc/tasks/tracking/mdp/` | Task observations, motion commands/sampling, rewards, terminations, reset/randomization events and metrics |
 | `src/super_gpc/tasks/tracking/rl/` | Stage 1 tracker and Stage 2 prior configuration, training, evaluation, export and run lifecycle |
 | `src/super_gpc/tasks/steering/` | Joystick CoLA environment, commands and rewards (`mdp.py`), training, export and run lifecycle (`rl/`) |
@@ -80,8 +80,8 @@ static inspection, a clean import or an attractive recording alone.
   checkpoint identifiers or state snapshots as reviewable evidence.
 - Validate stage-specific behavior. Check real/model prediction agreement,
   encoder/FSQ gradients and code usage for Stage 1; held-out token prediction
-  and closed-loop generation/recovery for Stage 2; command tracking, idle gaze
-  and falls for the joystick CoLA; settling on the back, impacts and pushes for
+  and closed-loop generation/recovery for Stage 2; command tracking and falls
+  for the joystick CoLA; settling on the back, impacts and pushes for
   get-down. Validate checkpoint resume and export when those paths change.
 - Use scratch probes or assertions to investigate invariants, then remove
   temporary code before committing. Reusable training, evaluation and export

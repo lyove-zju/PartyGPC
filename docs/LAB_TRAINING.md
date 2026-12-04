@@ -41,7 +41,7 @@ uv run python -c "import torch, mjlab; print(torch.__version__, torch.cuda.get_d
 uv run miniverse version                                          # miniverse 0.9.3
 ```
 
-依赖要从 GitHub（mjlab、dollhouse-robots）、PyPI 和 download.pytorch.org 下载。如果实验室访问不了这些地址，需要先配代理。
+依赖要从 GitHub（mjlab）、PyPI 和 download.pytorch.org 下载。如果实验室访问不了这些地址，需要先配代理。
 
 ### 2.1 下载慢，或者驱动低于 580（2026-11-29 在一台 8×RTX 4090 48 GB、驱动 550.127 / CUDA 12.4 的机器上验证过）
 
