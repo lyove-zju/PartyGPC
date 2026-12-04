@@ -793,6 +793,42 @@ counters, RNG and generators) and an exported, published policy; numbered
 `gpc-render-joystick` renders an export through its own controller with a
 scripted joystick sequence.
 
+### PPO baseline without the prior
+
+Decision (2026-12-04): the control for the prior is `gpc-train-joystick-ppo`,
+the joystick task above trained from scratch, without the Stage 2 prior and
+decoder. Everything the task defines is shared: the steering environment
+(resets, commands, stops, reward, terminations, Stage 1 randomization and
+noisy sensing), the critic inputs, the evaluation (seeds, success
+thresholds, metrics) and the 500 M transition budget. The rollout reward has
+no KL term, since there is no base policy.
+
+The policy and PPO are MJLab's Unitree G1 velocity recipe
+(`mjlab/tasks/velocity/config/g1/rl_cfg.py`, RSL-RL PPO), reimplemented in
+`tasks/steering/rl/ppo_baseline.py` so the run keeps this repository's
+evaluation, state preservation and Miniverse lifecycle. A tuned
+from-scratch recipe rather than the CoLA PPO settings, which were chosen
+for adapters on a pretrained policy, keeps the baseline from being a
+strawman.
+
+| Setting | Value | Source |
+| --- | --- | --- |
+| Actor | ELU MLP 512-256-128; Gaussian with learned per-joint std (initial 1.0, normalized action units); samples clipped to ±5 before execution | MJLab G1 velocity; clip: decoder's |
+| Actor input | Ten-frame noisy history (the decoder's 930 scalars) and the 4-D local command, running-normalized | Choice: the information the CoLA policy and decoder see |
+| Critic | ELU MLP 512-256-128 on the running-normalized CoLA critic input (clean frame, command, six privileged features) | MJLab G1 velocity; input: CoLA |
+| Normalization | Running mean/std over all collected samples, ε 0.01, updated only during collection | RSL-RL `EmpiricalNormalization` |
+| Rollout / minibatches / epochs | 24 steps / 4 / 5 (4096 envs: 24,576 per minibatch) | MJLab G1 velocity |
+| Optimizer | One Adam over actor and critic, LR 1e-3 adapted to a 0.01 update KL (÷1.5 above 2×, ×1.5 below ½×, within [1e-5, 1e-2]) | MJLab G1 velocity |
+| Losses | Clipped surrogate (0.2), clipped value loss (0.2) × 1.0, entropy bonus 0.01 | MJLab G1 velocity |
+| Advantages | GAE (0.99, 0.95), normalized over the batch; timeouts bootstrap, physical terminations do not | MJLab G1 velocity; bootstrapping: CoLA |
+| Gradient clipping | Global norm 1.0 | MJLab G1 velocity |
+| Budget | 500 M transitions (5086 iterations at 4096 envs) | G1 gpc, as the CoLA |
+| Evaluation and export | Deterministic mean action | Choice |
+
+Checkpoints, exports and publication follow the CoLA run (every 100
+iterations, numbered every 500); the Miniverse bundle has the same
+movement and facing controls with its own controller.
+
 ## Get-down
 
 Get-down trains CoLA adapters on the frozen prior so the robot gets onto its

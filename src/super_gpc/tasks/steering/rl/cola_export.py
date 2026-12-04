@@ -83,7 +83,18 @@ def build_bundle(
   metadata: dict,
   speed_max: float,
   embodiment_from: Path | None = None,
+  *,
+  io: tuple[tuple, tuple] | None = None,
+  template: str = "miniverse_cola_policy.py",
+  name: str = "GPC joystick steering (CoLA)",
+  description: str = (
+    "Command-adapted generative prior: the left stick sets walking velocity in the "
+    "commanded facing frame, the right stick or slider sets facing. A centred stick "
+    "stops the robot."
+  ),
 ) -> dict:
+  """Joystick bundle around ``graph``. The no-prior PPO baseline passes its
+  own interface (``io``), controller ``template``, name and description."""
   if out.exists():
     shutil.rmtree(out)
   if embodiment_from is None:
@@ -92,7 +103,7 @@ def build_bundle(
     shutil.copytree(embodiment_from, out / "embodiment")
     actuators = [f"{n}_actuator" for n in G1.ACTION_JOINT_NAMES]
   model_path = out / "models" / "policy.onnx"
-  inputs, outputs = interface()
+  inputs, outputs = interface() if io is None else io
   onnx_sha = X.export_model(graph, model_path, bundle_id, provenance, actuators, inputs, outputs)
   constants = dict(
     INITIAL_STATE=initial_state(),
@@ -104,18 +115,14 @@ def build_bundle(
     NUM_TOKENS=P.NUM_TOKENS,
     SPEED_MAX=speed_max,
   )
-  template = (Path(__file__).parent / "miniverse_cola_policy.py").read_text()
+  template = (Path(__file__).parent / template).read_text()
   source = "\n".join(f"{k} = {v!r}" for k, v in constants.items()) + "\n\n" + template
   (out / "policy.py").write_text(source)
   bundle = dict(
     version="v1",
     id=bundle_id,
-    name="GPC joystick steering (CoLA)",
-    description=(
-      "Command-adapted generative prior: the left stick sets walking velocity in the "
-      "commanded facing frame, the right stick or slider sets facing. A centred stick "
-      "stops the robot."
-    ),
+    name=name,
+    description=description,
     primarySimulator="mujoco",
     embodiment=dict(kind="mjcf", path="embodiment/robot.xml"),
     models=[dict(id="policy")],

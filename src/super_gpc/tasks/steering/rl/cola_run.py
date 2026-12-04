@@ -151,13 +151,13 @@ class ColaRun:
   def __init__(
     self,
     cfg: ColaCfg,
-    prior: Path,
+    prior: Path | None,
     run_dir: Path,
     device: str,
     name: str,
   ):
     self.cfg, self.run_dir, self.device, self.job_id = cfg, Path(run_dir), device, name
-    self.prior_path = Path(prior)
+    self.prior_path = None if prior is None else Path(prior)
     self.binding_path = self.run_dir / "miniverse.json"
     self.trainer = self.make_trainer()
     self.run_dir.mkdir(parents=True, exist_ok=True)
@@ -169,10 +169,10 @@ class ColaRun:
     self.export_failures = 0
 
   def _bind_miniverse(self) -> dict:
-    info = self.trainer.prior_info
+    info = self.trainer.prior_info  # None for the no-prior PPO baseline
     if self.binding_path.exists():
       binding = json.loads(self.binding_path.read_text())
-      if binding["prior"]["sha256"] != info["sha256"]:
+      if (binding["prior"] or {}).get("sha256") != (info or {}).get("sha256"):
         raise ValueError("this run directory was created with a different Stage 2 prior")
       return binding
     prov = provenance(self.cfg, self.motions, self.device, [])
