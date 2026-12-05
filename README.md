@@ -42,6 +42,10 @@ getting back up is not a task in this repository.
   stand-to-on-back windows of the training corpus, a pelvis-height reward and
   floor-impact penalties. Half of its resets come from a bank of
   joystick-policy rollout states.
+- **Multi-skill bundle.** The trained joystick and get-down adapters and the
+  unconditioned prior packed into one ONNX graph and one Miniverse bundle
+  with a run-time skill switcher. Packaging only: no retraining, and each
+  skill must reproduce its single-task policy token for token.
 
 ## Quick start
 
@@ -68,7 +72,16 @@ uv run gpc-collect-joystick-starts --cola runs/joystick/checkpoints/policy_<K>.p
   --out data/joystick_starts.pt
 uv run gpc-train-get-down --prior runs/stage2/checkpoints/policy_<M>.pt \
   --motions data/motions --starts data/joystick_starts.pt --run-dir runs/get-down --iterations <L>
+
+# One bundle running both skills and the bare prior, with its parity and closed-loop checks
+uv run gpc-pack-skills --joystick runs/joystick/checkpoints/policy_<K>.pt \
+  --get-down runs/get-down/checkpoints/policy_<L>.pt \
+  --starts data/joystick_starts.pt --run-dir runs/skills
 ```
+
+The pack is a Miniverse run directory with one published checkpoint, so
+`miniverse serve runs` shows it and saves recordings into its `recordings/`.
+A pack is written once: a different pack needs a new `--run-dir`.
 
 LAFAN1 subject 5 and 5% of the other source groups (by hash) form the validation split.
 

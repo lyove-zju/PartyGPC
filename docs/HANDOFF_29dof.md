@@ -440,6 +440,79 @@ Stage 1 换了之后，Stage 2 必须用新 teacher 重训。
 - 结论：正式规模下 get-down 能从站立、行走和刚被推的状态平稳躺到背上，下降速度约为直接倒的一半，地面冲击约为直接倒的 1/3–1/4。但训练后期躺背比例不稳定，要挑 checkpoint，最后一个 checkpoint 不能直接用。
 - 局限：只跑了一个 seed；波动的原因没有诊断；录像只覆盖了 9 种推力里的 6 种（没有左推 1 m/s 和右推）。
 
+### 2.2.11 多技能打包（Stage A，2026-12-05，本机 WSL，只用 CPU）
+
+- 目标：spec "Multi-skill RLFT" 一节的 Stage A。不重新训练，把摇杆 adapter、get-down adapter 和不带条件的先验放进同一个 ONNX 图和同一个 Miniverse bundle，运行时用 `skill` one-hot 切换，不换权重。Stage B（一个共享 adapter）还没开始。
+- 代码：`src/super_gpc/tasks/skills/`（`export.py` 和控制器模板 `miniverse_skills_policy.py`），入口 `gpc-pack-skills`（`scripts/pack_skills.py`）。基于 `8b32a48`，和本节在同一个提交里。
+- 输入（从实验室拷到本机 `runs/skills_pack_inputs/`）：
+  - 摇杆 `joy_main` 的 `policy_0007629.pt`（sha256 `28397dda…`）
+  - get-down `gd_main` 的 `policy_0001500.pt`（`8240ae77…`）
+  - 起点库 `joy7500.pt`（`229f8f79…`），只用来取一致性检查的样本
+  - get-down 用 step-1500，不是 2.2.10 推荐的 step-1900：打包要读 native `policy_*.pt`，手上只有 step-1500 和 step-2000 两个。step-1500 的 eval 躺背比例是 99.5%（2.2.10 的表）。
+- 命令（WSL 的 venv 是在加入口之前装的，没有 `gpc-pack-skills` 这个命令，所以用模块方式跑；重新 `uv sync` 之后两种写法等价）：
+
+```bash
+python -m super_gpc.scripts.pack_skills   --joystick runs/skills_pack_inputs/policy_0007629.pt   --get-down runs/skills_pack_inputs/policy_0001500.pt   --starts runs/skills_pack_inputs/joy7500.pt   --run-dir ~/gpc-runs/skills_pack2
+```
+
+- 入口改过一次：最早是 `--out <bundle 源目录>`，记录写在 `gpc-skills.json`（`runs/skills_pack/bundle/` 里留着那一版的产物）。现在是 `--run-dir`：bundle 在 `<run-dir>/bundle/`，记录在 `<run-dir>/pack.json`。闭环检查通过后，run 目录成为一个 Miniverse run，带一个已发布的 checkpoint（step 取摇杆的 7629，标签 `joystick-7629+get-down-1500`），`miniverse serve` 可以直接打开，录像存进 `<run-dir>/recordings/`。同一个 run 目录只能打包一次。
+- 一致性（记录在 `<run-dir>/pack.json`；ONNX sha256 `fcc07d32…`，`policy.py` `2a273049…`。四次打包的这两个哈希相同，下面两张表的数字在 `skills_pack2` 的 `pack.json` 里也一样）：
+
+| 检查 | 样本 | token 不一致 | 最大差 |
+|---|---|---|---|
+| 合并图 vs 单任务摇杆图（native） | 11 | 0 | 动作 0 |
+| 合并图 vs 单任务 get-down 图（native） | 11 | 0 | 动作 0 |
+| 合并图 native vs ONNX Runtime | 32（三个技能轮流） | 0 | 动作 4.5e-6，关节目标 1.8e-6 |
+
+- 闭环检查：用 bundle 自己的 `policy.py` 和 ONNX，在 native MuJoCo 里连续跑一个技能序列，中途切技能时不重置观测历史和任务历史。每一步都用合并的 native 图从同样的输入重算一遍 token。
+
+| 阶段 | 时长 | 结果 |
+|---|---|---|
+| 摇杆，原地站立 | 2 s | 后半段速度 0.003 m/s，骨盆 0.790 m |
+| 摇杆，前进 0.8 m/s | 3 s | 后半段平均 0.765 m/s，骨盆最低 0.734 m |
+| get-down | 4 s | 结束时躯干 0.065 m、骨盆 0.069 m（躺下的判定线是躯干 0.2 m） |
+| 只用先验站起来 | 最多 60 s | 切换后 2.9 s 判定站起来（骨盆高于 0.6 m 且直立，连续 1 s，也就是约 1.9 s 时已经站起），结束时骨盆 0.790 m |
+
+  - 共 594 步：`fell=false`，`lay_down=true`，`stood_up=true`。token 不一致 1 步，在先验阶段；其余步的动作最大差 6.2e-6。
+  - 通过条件：摇杆阶段不摔倒，并且 get-down 阶段结束时躯干低于判定线。只用先验站起来只报告，不作为通过条件。
+  - 先验阶段的结果只是一次采样（控制器的随机数种子固定为 0），不代表成功率。这次比探针的中位数（19 s）快得多；和探针不同的地方是这里只躺了 4 s 就切换（探针躺 8 s），而且是 native MuJoCo 单个环境。成功率见下面的探针。
+- 检查本身改过两次：
+  - 第一次用 get-down step-2000 打包，闭环里 get-down 阶段结束时骨盆还在 0.785 m（没躺下，和 2.2.10 一致），但当时的检查没有判这一条，还把之后一直站着算成了"站起来"。现在的规则是：`fell` 只在摇杆阶段判；`lay_down` 要求 get-down 阶段结束时躯干低于判定线；"站起来"只在从躺着开始的阶段计，站稳 1 s 就结束。
+  - "直立"原来取错了四元数分量（用了 y、z，等于把偏航也算进去），同一条轨迹被报成第 28.9 s 才站起来；对照渲染图发现机器人几秒内就已经站着。改成骨盆 z 轴的世界 z 分量（x、y）后是 2.9 s。
+  - 门禁复核：改完后用 step-2000 再打包一次，get-down 阶段结束时躯干 0.829 m，命令报 `closed loop failed: fell=False lay_down=False`，退出码 1。
+- 速度：合并图每步跑三次先验（每个技能一次）。本机 CPU（Ryzen 9 8940HX）上 ONNX Runtime 单步 71–80 ms（四次打包分别是 71、73、72 和 80 ms），而 50 Hz 控制的一步是 20 ms，所以在这台机器的 CPU 上达不到实时。浏览器里更慢，见下面的浏览器检查。
+- 站起来的探针（2026-12-04，本机 5060，768 个 MJLab env，脚本和结果在 WSL 的 `~/gpc-scratch/getup_probe2.py`、`getup60.json`，没有提交）：先用 get-down step-1500 躺 8 s（759 个 env 躺稳，骨盆 0.079 m），然后分三组各跑 60 s。
+
+| 组 | env 数 | 60 s 内站起来 | 用时中位数 / p90 | 结束时还躺着 | 地面冲击峰值中位数 / p95 |
+|---|---|---|---|---|---|
+| 继续用 get-down adapter（对照） | 255 | 0% | — | 100% | 0.46 / 0.58 kN |
+| 先验，全分布采样 | 253 | 55% | 19 s / 41 s | 26% | 1.02 / 1.96 kN |
+| 先验，top-p 0.9 | 251 | 15% | 15 s / 44 s | 80% | 0.43 / 1.28 kN |
+
+  - 全分布采样那组有 13 个 env 站起来以后又倒了，结束时站着的是 50%。
+  - 结论：先验里有起身动作，但成功率和用时都不够当一个技能用。五个技能的目标需要单独训练一个起身 adapter。
+- 浏览器检查（2026-12-05 夜间，本机 WSL 里 `miniverse serve ~/gpc-runs --port 8765`，页面开在 Claude 桌面应用的预览面板里，run `skills_pack2`）：
+  - 起因：第一个 run（`skills_pack`）的 bundle 里，`skill` 命令带 `restart: "episode"`，在浏览器里一切技能回合就重开，没法从站立接着躺下。native 闭环检查不经过 Miniverse 的命令处理，查不出这个问题。去掉这一项后重新打包成 `skills_pack2`；两个 bundle 的 `bundle.json` 只差这一行，ONNX 和 `policy.py` 的哈希不变。
+  - 做法：用查看器的 `setCommand` 接口按脚本下发命令，没有用鼠标操作界面上的控件。每隔约 0.17 s 仿真时间采一次控制器指标，共 618 个采样，从仿真 15.2 s 开始；在那之前机器人以摇杆技能、零命令站着。
+
+| 阶段 | 仿真时间 | 结果 |
+|---|---|---|
+| 摇杆，原地站立 | 15.2–21.4 s | 速度 0.000 m/s，骨盆 0.789 m |
+| 摇杆，前进 0.8 m/s | 21.5–32.8 s | 平均 0.66 m/s（后半段 0.62），骨盆最低 0.735 m |
+| 摇杆，前进 0.8 m/s，同时改朝向 | 33.0–43.5 s | 平均 0.63 m/s（后半段 0.66）；朝向误差从 0.98 rad 降到 0.12 rad |
+| get-down（停下 0.7 s 后切换） | 44.5–64.1 s | 切换后 1.8 s 躯干低于 0.2 m；结束时躯干 0.081 m、骨盆 0.079 m |
+| 只用先验站起来 | 64.3–108.1 s | 切换后 27.7 s 骨盆高于 0.2 m，33.4 s 高于 0.6 m，之后 10.4 s 没有再低于 0.6 m；结束时骨盆 0.72 m |
+| 切回摇杆，前进 0.6 m/s | 108.2–111.0 s | 最后 1.8 s 平均 0.63 m/s，骨盆最低 0.73 m，没有摔 |
+| 摇杆，停下 | 111.2–117.1 s | 后半段速度 0.001 m/s，骨盆 0.785 m |
+
+  - 连续性：三次切换前后 `policy_index` 一直递增（763 → 5856，每仿真秒 50 步），仿真时间没有回退，位置没有跳变。
+  - 起身：这里只按骨盆高度判，没有判直立，和打包命令里的判定不同。33.4 s 是一次采样；native 闭环那次是 2.9 s，探针的中位数是 19 s。
+  - 前进速度：命令 0.8 m/s 时实际 0.62–0.66 m/s，低于 native 闭环的 0.765 m/s。原因没查。
+  - 速度：浏览器实时率 0.16–0.17，相当于一步控制约 120 ms。推理后端是 WebGPU 还是 WASM 没有确认。
+  - 录像：`~/gpc-runs/skills_pack2/recordings/a5ccd7eb-e476-46ce-9e25-566f2ca59332.rrd`，39.9 MB，sha256 `d980f034…`，5855 帧，和回合的 5856 步对得上。从服务端重新下载的哈希和磁盘上的一致，`rerun rrd stats` 能把文件读完（13,819 个 chunk、43 个 entity path）。没有在 Miniverse 页面里回放过。
+- 产物：本机 WSL 的 `~/gpc-runs/skills_pack2/`（`bundle/source.mini` 190 MB，sha256 `acae6179…`；`pack.json`；上面的录像）。`runs/skills_pack/bundle/` 是旧入口打的那一版（`source.mini` 和 `gpc-skills.json`，`skill` 命令还带 `restart`）。渲染见 `runs/skills_pack/render/`（`skills_sequence.mp4`、`contact_sheet.png`，按闭环检查记录的 qpos 离线渲染）。
+- 局限：native 闭环只跑了一个序列、一个种子；浏览器里也只跑了一条序列，命令是脚本下发的，界面控件没有手动操作过；没有测带推力的切换，也没有测行走中直接切到 get-down 以外的组合；`skills_pack2` 和录像只在本机 WSL 里。
+
 ### 2.3 后续
 
 1. A/B 已在 512 env（2.2.1）和 4096 env（2.2.4）上完成，保留 PartyMimic 配方为默认值。还没做的：用多个 seed 复核，以及检查倒地起身类片段的跟踪效果。
@@ -447,6 +520,7 @@ Stage 1 换了之后，Stage 2 必须用新 teacher 重训。
 3. 摇杆 CoLA：已经移植（2.2.7），正式规模也跑完了（2.2.8），推荐 step-7500。还没做的：后退和快速侧移只能跟上 55–75%；没有和"不用先验的 PPO"对照；没有测抗推。
 4. get-down：已经移植（2.2.9），正式规模也跑完了（2.2.10），推荐 step-1900。还没做的：后期躺背比例波动（最后一个 checkpoint 只有 34%），原因没查；只跑了一个 seed。
 5. `pyproject.toml` 里的 `dollhouse-robots` 依赖和 Dollhouse 常量模块：已删除，`uv.lock` 已同步去掉该依赖。
+6. 多技能：Stage A（打包）已完成，bundle 也在浏览器里跑过一条完整序列并录了像（2.2.11）。还没做的：Stage B（一个共享 adapter，spec "Multi-skill RLFT"）；训练起身 adapter；合并图单步 71–80 ms，浏览器实时率约 0.16，达不到实时；浏览器里前进速度偏低的原因。
 
 ## 3. 环境与坑
 

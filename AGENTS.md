@@ -26,6 +26,7 @@ simulation stack, shadow its `mjlab` namespace, or edit installed dependencies.
 | `src/super_gpc/tasks/tracking/rl/` | Stage 1 tracker and Stage 2 prior configuration, training, evaluation, export and run lifecycle |
 | `src/super_gpc/tasks/steering/` | Joystick CoLA environment, commands and rewards (`mdp.py`), training, export and run lifecycle (`rl/`) |
 | `src/super_gpc/tasks/get_down/` | Get-down CoLA environment and MDP terms (`mdp.py`), training, export, start bank and run lifecycle (`rl/`) |
+| `src/super_gpc/tasks/skills/` | Multi-skill packaging: one graph and bundle running several trained CoLA adapters, skill switcher and Miniverse controller |
 | `src/super_gpc/rl/` | Learning components shared across stages, such as FSQ, networks, the code prior, CoLA adapters, learned dynamics and replay |
 | `src/super_gpc/scripts/` | Thin train, collect, evaluate and render entry points calling package code |
 | `docs/` | Authoritative spec, design decisions, dataset manifests and small validation reports |

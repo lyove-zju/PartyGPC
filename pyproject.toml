@@ -32,6 +32,7 @@ gpc-train-joystick = "super_gpc.scripts.train_joystick:main"
 gpc-render-joystick = "super_gpc.scripts.render_joystick:main"
 gpc-collect-joystick-starts = "super_gpc.scripts.collect_joystick_starts:main"
 gpc-train-get-down = "super_gpc.scripts.train_get_down:main"
+gpc-pack-skills = "super_gpc.scripts.pack_skills:main"
 
 [project.entry-points."mjlab.tasks"]
 super_gpc = "super_gpc.tasks"

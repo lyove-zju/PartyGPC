@@ -901,6 +901,78 @@ Per step, without dt scaling:
   damping mode are evaluated with the same seeds at iteration 0.
 - Transition cap 2000 × 4096 × 32; `--iterations` is the run budget.
 
+## Multi-skill RLFT
+
+Decision (2026-12-05): one checkpoint runs several CoLA skills selected by
+the task input `c`, with no weight swap at run time, as in the upstream
+demonstration (one rank-64 FiLM-conditioned DoRA, five skills). Delivered in
+two stages: packaging first, a single shared adapter afterwards.
+
+### Stage A: packaged skills
+
+The existing per-skill adapters ship together in one ONNX graph and one
+Miniverse bundle, with a `skill` one-hot input:
+
+| Skill | Branch |
+| --- | --- |
+| Joystick | joystick adapters, `c` = 4-D local command |
+| Get down | get-down adapters, `c` = in-graph five-frame task input |
+| Stand up (prior) | unconditioned prior, base sampling, `c` unused |
+
+Every branch runs each step and the one-hot selects the tokens before the
+shared frozen decoder, so the step costs one prior pass per additional skill.
+The graph must reproduce each single-task policy exactly (token-level check
+against the native policy, then ONNX Runtime parity), and the controller
+switches skills mid-episode without resetting the observation or task
+history. No retraining and no behaviour change: this is the shipping form
+until the shared adapter matches it, and its reference for Stage B.
+
+`gpc-pack-skills` also runs the bundle's own controller in native MuJoCo
+through stand, walk, get down and stand up on the prior, and fails unless the
+robot stays up on the joystick and ends the get-down phase with the torso
+below the lying height. Standing up on the prior is reported, not required:
+that phase runs for up to 60 s (the get-up probe's budget) and ends once the
+pelvis has been above 0.6 m and upright for 1 s.
+Skill checkpoints are chosen by their own evaluation and closed-loop check,
+not by being the last one.
+
+### Stage B: one shared adapter
+
+`c` is the concatenation of a skill one-hot (S), the joystick command (4) and
+the get-down task history (30), with inactive fields zero. FiLM γ and β stay
+linear in `c`, so a skill one-hot gives each skill its own affine modulation
+of the rank-space activations while A, B and `m` are shared; rank 64, α 64
+(scaling 1.0). `m` starts at zero, so new skills start from the prior.
+
+Training is one PPO over both environments: the skills trainer owns the
+joystick and get-down environments, collects both each iteration and
+concatenates the batches, with stratified per-skill sampling, one critic per
+skill (the reward scales differ by an order of magnitude), per-skill return
+standardization and the same per-step KL to the unconditioned prior. Skills
+are fixed per episode in the first version; a fraction of episodes that
+switch skills mid-episode (only standing → get-down and lying → get-up)
+follows. Warm start: A/B/`m` and the joystick command columns from the
+joystick adapter, the get-down columns from the get-down adapter; one shared
+A/B cannot represent both exactly, so that is an initialization, not an
+equivalence.
+
+Skills and status:
+
+| Skill | Status |
+| --- | --- |
+| Joystick | trained (`joy_main` 7629) |
+| Get down | trained (`gd_main` 1500; the final iteration 2000 does not lie down) |
+| Stand up | no adapter; the unconditioned prior is the interim (below) |
+| Sit/idle, one more | not scoped |
+
+Get-up evidence (probe, 2026-12-04; 768 MJLab envs; `gd_main` step 1500 as the
+lying source; 8 s lying, then 60 s): from the settled on-back state, full-
+support prior sampling stands the robot up in 55% of cases (median 19 s,
+p90 41 s), top-p 0.9 in 15%, and the get-down adapter never gets up; peak
+floor force is about twice the get-down policy's. The prior therefore
+contains the motion but is not a usable stand-up skill, and the five-skill
+target needs a trained get-up adapter (Stage B or a separate run).
+
 ## Checkpoints and Miniverse publication
 
 Every training run, including smoke runs, is a local Miniverse run
@@ -938,6 +1010,7 @@ in nominal physics, clean sensing and no calibration bias.
 | Stage 2 | `prior`: one step of nucleus sampling and the frozen decoder in one graph | Start-pose switcher and sampler-seed switcher (8 seeds) |
 | Joystick | `policy`: adapted prior and frozen decoder | Movement joystick (≤ 1.5 m/s) and facing scalar |
 | Get-down | `policy`: in-graph task frames, adapted prior and frozen decoder | Start switcher over named bank states, push switcher (the evaluation's conditions), controller switcher (get down / approximate damping) |
+| Multi-skill (packaged) | `policy`: every adapter branch, in-graph task frames and the frozen decoder | Skill switcher (joystick / get down / stand up on the prior), movement joystick and facing |
 
 Controllers read native MuJoCo state, keep the past observations and the
 executed previous action, and draw the four uniforms per step, so they own
